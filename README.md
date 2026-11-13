@@ -4,9 +4,11 @@
 
 confdantic fills a Pydantic model from config files, environment variables, and CLI flags, and tells you where each value came from.
 
-[![Tests](https://img.shields.io/github/actions/workflow/status/zigai/confdantic/tests.yml?branch=master&label=Tests)](https://github.com/zigai/confdantic/actions/workflows/tests.yml)
-[![PyPI](https://img.shields.io/pypi/v/confdantic?color=blue)](https://pypi.org/project/confdantic/)
-[![License](https://img.shields.io/github/license/zigai/confdantic)](LICENSE)
+[![tests](https://img.shields.io/github/actions/workflow/status/zigai/confdantic/tests.yml?branch=master&label=tests&labelColor=30363d)](https://github.com/zigai/confdantic/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/confdantic?label=PyPI&color=blue&logo=pypi&logoColor=white&labelColor=30363d)](https://pypi.org/project/confdantic/)
+[![Python](https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white&labelColor=30363d)](pyproject.toml)
+[![downloads](https://img.shields.io/pypi/dm/confdantic?label=downloads&color=blue&labelColor=30363d)](https://pepy.tech/projects/confdantic)
+[![license](https://img.shields.io/github/license/zigai/confdantic?label=license&labelColor=30363d)](LICENSE)
 
 - **One model:** Pydantic validates every layer.
 - **Layers:** files, environment variables, and flags each override the one below.

@@ -23,11 +23,12 @@ def _first_regular_file(candidates: Iterable[Path]) -> Path | None:
 
 def user_root(app_name: str, environment: Mapping[str, str]) -> Path:
     if os.name == "nt":
-        base = environment.get("APPDATA") or Path.home() / "AppData" / "Roaming"
+        base = Path(environment.get("APPDATA") or Path.home() / "AppData" / "Roaming")
     else:
-        base = environment.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+        raw = environment.get("XDG_CONFIG_HOME", "")
+        base = Path(raw) if raw and Path(raw).is_absolute() else Path.home() / ".config"
 
-    return Path(base) / app_name
+    return base / app_name
 
 
 def discover_user_file(
@@ -43,8 +44,16 @@ def discover_system_file(
     if os.name == "nt":
         roots = [Path(environment.get("ProgramData") or "C:\\ProgramData") / app_name]
     else:
-        dirs = environment.get("XDG_CONFIG_DIRS") or "/etc/xdg"
-        roots = [Path(part.strip()) / app_name for part in dirs.split(":") if part.strip()]
+        raw_dirs = environment.get("XDG_CONFIG_DIRS") or "/etc/xdg"
+        valid_dirs = [
+            Path(part.strip())
+            for part in raw_dirs.split(":")
+            if part.strip() and Path(part.strip()).is_absolute()
+        ]
+        if not valid_dirs:
+            valid_dirs = [Path("/etc/xdg")]
+
+        roots = [directory / app_name for directory in valid_dirs]
 
     return _first_regular_file(
         root / f"config{extension}" for root in roots for extension in extensions
@@ -74,3 +83,11 @@ def config_edit_path(
         discover_user_file(app_name, extensions, environment)
         or user_root(app_name, environment) / f"config{extensions[0]}"
     )
+
+
+__all__ = [
+    "config_edit_path",
+    "discover_system_file",
+    "discover_user_file",
+    "user_root",
+]

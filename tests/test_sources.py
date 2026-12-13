@@ -179,3 +179,24 @@ def test_json5_is_not_a_format(tmp_path: Path):
     path.write_text("{host: 'x',}")
     with pytest.raises(UnsupportedFormatError):
         load(Config, path, formats=("json5",))
+
+
+def test_xdg_ignores_relative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from confdantic.discovery import discover_system_file, user_root
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert user_root("demo", {"XDG_CONFIG_HOME": "./relative"}) == tmp_path / ".config" / "demo"
+    assert user_root("demo", {"XDG_CONFIG_HOME": "relative/dir"}) == tmp_path / ".config" / "demo"
+
+    abs_dir = tmp_path / "sys"
+    (abs_dir / "demo").mkdir(parents=True)
+    sys_file = abs_dir / "demo" / "config.toml"
+    sys_file.write_text("port = 1\n", encoding="utf-8")
+
+    rel_dir = tmp_path / "rel"
+    (rel_dir / "demo").mkdir(parents=True)
+    (rel_dir / "demo" / "config.toml").write_text("port = 2\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    found = discover_system_file("demo", (".toml",), {"XDG_CONFIG_DIRS": f"./rel:{abs_dir}"})
+    assert found == sys_file

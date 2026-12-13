@@ -7,14 +7,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "filelock>=3",
-    "json-with-comments>=1.0.0",
-    "pydantic>=2.12.3",
-    "ruamel-yaml>=0.18.15",
-    "tomlkit>=0.12.3",
-    "typing-inspection>=0.4.2",
-]
+dependencies = ["filelock>=3"]
 
 classifiers = [
     "Typing :: Typed",
@@ -52,8 +45,27 @@ keywords = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=9.0.3", "coverage>=7.14.1", "pyyaml>=6.0.1", "hypothesis>=6", "jsonschema>=4"]
+pydantic = ["pydantic>=2.12.3"]
+toml = ["tomlkit>=0.12.3"]
+yaml = ["ruamel-yaml>=0.18.15"]
+jsonc = ["json-with-comments>=1.0.0"]
+all = ["pydantic>=2.12.3", "tomlkit>=0.12.3", "ruamel-yaml>=0.18.15", "json-with-comments>=1.0.0"]
+test = [
+    "pydantic>=2.12.3",
+    "tomlkit>=0.12.3",
+    "ruamel-yaml>=0.18.15",
+    "json-with-comments>=1.0.0",
+    "pytest>=9.0.3",
+    "coverage>=7.14.1",
+    "pyyaml>=6.0.1",
+    "hypothesis>=6",
+    "jsonschema>=4",
+]
 dev = [
+    "pydantic>=2.12.3",
+    "tomlkit>=0.12.3",
+    "ruamel-yaml>=0.18.15",
+    "json-with-comments>=1.0.0",
     "pyyaml>=6.0.1",
     "pytest>=9.0.3",
     "coverage>=7.14.1",
@@ -124,7 +136,6 @@ enable = [
     "no-str-exception-translation",
     "no-underscore-class",
     "public-method-order",
-    "no-bare-object-annotations",
     "no-named-tuple",
     "no-static-if-condition",
     "sorted-attributes",
@@ -161,6 +172,8 @@ ignore = [
     "E501",
     "PIE804",
     "S101",
+    "S311",
+    "S603",
     "EM101",
     "PYI041",
     "PYI051",
@@ -258,6 +271,10 @@ default-groups = ["dev"]
 
 [dependency-groups]
 dev = [
+    "pydantic>=2.12.3",
+    "tomlkit>=0.12.3",
+    "ruamel-yaml>=0.18.15",
+    "json-with-comments>=1.0.0",
     "pytest>=9.0.3",
     "coverage>=7.14.1",
     "pyyaml>=6.0.1",

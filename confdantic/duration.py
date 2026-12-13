@@ -3,9 +3,11 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 from decimal import Decimal
-from typing import Annotated, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BeforeValidator, PlainSerializer
+if TYPE_CHECKING:
+    from pydantic import GetCoreSchemaHandler
+    from pydantic_core import CoreSchema
 
 UNIT_MICROSECONDS: dict[str, Decimal] = {
     "d": Decimal(86400000000),
@@ -22,8 +24,73 @@ UNIT_MICROSECONDS: dict[str, Decimal] = {
 TERM_PATTERN = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s|m|h|d|w)")
 
 
-def parse_duration(text: str) -> timedelta:
-    """Parse a duration string into a standard datetime.timedelta."""
+class Duration(timedelta):
+    """A ``timedelta`` that parses and formats human-readable duration strings."""
+
+    def __str__(self) -> str:
+        return format_duration(self)
+
+    @classmethod
+    def parse(cls, text: str) -> Duration:
+        """Parse a human-readable duration string into a ``Duration``."""
+        return parse_duration(text)
+
+    @classmethod
+    def from_timedelta(cls, value: timedelta) -> Duration:
+        """Convert any ``timedelta`` to a ``Duration``."""
+        if isinstance(value, cls):
+            return value
+
+        return cls(days=value.days, seconds=value.seconds, microseconds=value.microseconds)
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        source_type: Any,  # noqa: ANN401 - Pydantic core schema protocol
+        handler: GetCoreSchemaHandler,
+    ) -> CoreSchema:
+        del source_type, handler
+        from pydantic_core import core_schema
+
+        def to_duration(value: object) -> object:
+            if isinstance(value, cls):
+                return value
+
+            if isinstance(value, timedelta):
+                return cls.from_timedelta(value)
+
+            if isinstance(value, str):
+                return parse_duration(value)
+
+            return value
+
+        def wrap_timedelta(value: timedelta) -> Duration:
+            return cls.from_timedelta(value)
+
+        inner = core_schema.no_info_after_validator_function(
+            wrap_timedelta,
+            core_schema.timedelta_schema(),
+        )
+
+        return core_schema.no_info_before_validator_function(
+            to_duration,
+            inner,
+            json_schema_input_schema=core_schema.union_schema(
+                [
+                    core_schema.str_schema(),
+                    core_schema.int_schema(),
+                    core_schema.float_schema(),
+                ]
+            ),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                format_duration,
+                return_schema=core_schema.str_schema(),
+            ),
+        )
+
+
+def parse_duration(text: str) -> Duration:
+    """Parse a duration string into a ``Duration`` (a ``datetime.timedelta`` subclass)."""
     s = text.strip()
     if not s:
         raise ValueError("Duration string cannot be empty")
@@ -35,7 +102,70 @@ def parse_duration(text: str) -> timedelta:
     if is_neg:
         int_us = -int_us
 
-    return timedelta(microseconds=int_us)
+    return Duration(microseconds=int_us)
+
+
+def format_duration(td: timedelta) -> str:
+    """Format a timedelta into its canonical duration string."""
+    total_us = td.days * 86_400_000_000 + td.seconds * 1_000_000 + td.microseconds
+    if total_us == 0:
+        return "0s"
+
+    is_neg = total_us < 0
+    rem = abs(total_us)
+
+    units: list[tuple[str, int]] = [
+        ("w", 604_800_000_000),
+        ("d", 86_400_000_000),
+        ("h", 3_600_000_000),
+        ("m", 60_000_000),
+        ("s", 1_000_000),
+        ("ms", 1_000),
+        ("us", 1),
+    ]
+    parts: list[str] = []
+    for u_name, u_factor in units:
+        count = rem // u_factor
+        if count > 0:
+            parts.append(f"{count}{u_name}")
+            rem %= u_factor
+
+    res = "".join(parts)
+
+    return f"-{res}" if is_neg else res
+
+
+def format_iso8601_duration(td: timedelta) -> str:
+    """Format a plain ``timedelta`` using ISO 8601 duration notation (matching Pydantic)."""
+    total_us = td.days * 86_400_000_000 + td.seconds * 1_000_000 + td.microseconds
+    if total_us == 0:
+        return "PT0S"
+
+    sign = "-" if total_us < 0 else ""
+    rem = abs(total_us)
+    days, rem = divmod(rem, 86_400_000_000)
+    hours, rem = divmod(rem, 3_600_000_000)
+    minutes, rem = divmod(rem, 60_000_000)
+    seconds, microseconds = divmod(rem, 1_000_000)
+
+    date_part = f"{days}D" if days else ""
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+
+    if minutes:
+        time_parts.append(f"{minutes}M")
+
+    if seconds or microseconds:
+        if microseconds:
+            frac = f"{microseconds:06d}".rstrip("0")
+            time_parts.append(f"{seconds}.{frac}S")
+        else:
+            time_parts.append(f"{seconds}S")
+
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+
+    return f"{sign}P{date_part}{time_part}"
 
 
 def _extract_sign(s: str) -> tuple[bool, str]:
@@ -86,50 +216,4 @@ def _parse_terms(s: str, original_text: str) -> Decimal:
     return total_us
 
 
-def format_duration(td: timedelta) -> str:
-    """Format a timedelta into its canonical duration string."""
-    total_us = td.days * 86_400_000_000 + td.seconds * 1_000_000 + td.microseconds
-    if total_us == 0:
-        return "0s"
-
-    is_neg = total_us < 0
-    rem = abs(total_us)
-
-    units: list[tuple[str, int]] = [
-        ("w", 604_800_000_000),
-        ("d", 86_400_000_000),
-        ("h", 3_600_000_000),
-        ("m", 60_000_000),
-        ("s", 1_000_000),
-        ("ms", 1_000),
-        ("us", 1),
-    ]
-    parts: list[str] = []
-    for u_name, u_factor in units:
-        count = rem // u_factor
-        if count > 0:
-            parts.append(f"{count}{u_name}")
-            rem %= u_factor
-
-    res = "".join(parts)
-
-    return f"-{res}" if is_neg else res
-
-
-def _parse_duration_input(value: Any) -> Any:  # noqa: ANN401
-    if isinstance(value, timedelta):
-        return value
-
-    if isinstance(value, str):
-        return parse_duration(value)
-
-    return value
-
-
-Duration: TypeAlias = Annotated[
-    timedelta,
-    BeforeValidator(_parse_duration_input, json_schema_input_type=str | int | float),
-    PlainSerializer(format_duration, return_type=str),
-]
-
-__all__ = ["Duration", "format_duration", "parse_duration"]
+__all__ = ["Duration", "format_duration", "format_iso8601_duration", "parse_duration"]

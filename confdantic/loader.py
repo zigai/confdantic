@@ -6,8 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Generic, TypeVar
 
-from pydantic import BaseModel, ValidationError
-
 from confdantic.discovery import discover_system_file, discover_user_file
 from confdantic.env import bind_environment
 from confdantic.errors import (
@@ -19,21 +17,21 @@ from confdantic.errors import (
     format_key,
     quote,
 )
-from confdantic.formats.base import Format, SupportsLocate
+from confdantic.formats.base import Format, SupportsLocate, SupportsMergeAnchors
 from confdantic.formats.registry import (
     Selected,
     discovery_extensions,
     format_for_path,
     select_formats,
 )
-from confdantic.formats.yaml import YAML
 from confdantic.io import read_bounded_bytes
 from confdantic.keypath import KeyPath, to_key_path
 from confdantic.merge import collect_origins, merge_overlay
+from confdantic.models.base import ModelValidationError
 from confdantic.plan import get_model_plan
 from confdantic.provenance import REDACTED, Metadata, Origin, SourceKind, UnknownKey
 
-M = TypeVar("M", bound=BaseModel)
+M = TypeVar("M")
 DEFAULT_MAX_FILE_SIZE = 1_048_576
 
 
@@ -45,7 +43,7 @@ class Contribution:
     to the name recorded as its `Origin.path`, such as `"--port"`.
     """
 
-    values: Mapping[str | KeyPath, object]
+    values: Mapping[str | KeyPath, Any]
     source: SourceKind = SourceKind.FLAG
     paths: Mapping[str | KeyPath, str] = field(default_factory=dict)
 
@@ -72,10 +70,10 @@ class Resolution(Generic[M]):
         self.active_files: list[str] = []
         self.unknown: list[UnknownKey] = []
 
-    def apply_defaults(self, defaults: BaseModel | None) -> None:
+    def apply_defaults(self, defaults: M | None) -> None:
         self._overlay(self.plan.default_document(), SourceKind.DEFAULT)
         if defaults is not None:
-            dump = defaults.model_dump(mode="python")
+            dump = self.plan.dump_instance(defaults)
             self._overlay(self.plan.to_document(dump, model=defaults), SourceKind.DEFAULT)
 
     def apply_file(self, path: str | Path, source: SourceKind, *, missing_ok: bool = False) -> None:
@@ -87,11 +85,13 @@ class Resolution(Generic[M]):
             fmt = self.selected[0].format
         else:
             fmt = format_for_path(path, self.selected)
+
         document = fmt.decode(
             read_bounded_bytes(path, max_file_size=self.max_file_size, stdin=self.stdin)
         )
         if "$schema" in document and "$schema" not in self.plan.by_key:
             document = {key: value for key, value in document.items() if key != "$schema"}
+
         location = None if is_stdin else str(Path(path).resolve())
         if location is not None:
             self.active_files.append(location)
@@ -135,18 +135,12 @@ class Resolution(Generic[M]):
 
         try:
             instance = self.plan.validate_document(self.accumulated)
-        except ValidationError as e:
-            errors = [
-                self._attribute(
-                    error["loc"],
-                    error["msg"],
-                    error["type"],
-                )
-                for error in e.errors()
-            ]
+        except ModelValidationError as e:
+            errors = [self._attribute(issue.loc, issue.msg, issue.type) for issue in e.issues]
         else:
             resolved = self.plan.to_document(
-                instance.model_dump(mode="python", include=set(self.plan.fields)), model=instance
+                self.plan.dump_instance(instance, include=set(self.plan.fields)),
+                model=instance,
             )
             for key, origin in collect_origins(
                 resolved, SourceKind.DEFAULT, None, self.plan
@@ -155,9 +149,10 @@ class Resolution(Generic[M]):
 
             meta = Metadata(self.origins, self.active_files, self.unknown, self.plan.keys())
             _run_validate_config(instance, meta)
+
             return instance, meta
 
-        # Raised outside the handler so the input-bearing ValidationError is not chained.
+        # Raised outside the handler so the input-bearing validation error is not chained.
         if len(errors) == 1 and isinstance(errors[0], InvalidEnvironmentValueError):
             raise errors[0]
 
@@ -177,7 +172,7 @@ class Resolution(Generic[M]):
     ) -> None:
         unknown = self.plan.unknown_keys(document)
         for key in unknown:
-            if isinstance(fmt, YAML) and fmt.is_merge_anchor(document, key):
+            if isinstance(fmt, SupportsMergeAnchors) and fmt.is_merge_anchor(document, key):
                 continue
 
             found = locator.locate(document, key) if locator is not None else None
@@ -232,7 +227,7 @@ class Resolution(Generic[M]):
         return ConfigError(message, key=key, origin=origin)
 
 
-def _run_validate_config(instance: BaseModel, meta: Metadata) -> None:
+def _run_validate_config(instance: Any, meta: Metadata) -> None:  # noqa: ANN401
     """Run an optional `validate_config(meta)` hook, collecting its failures."""
     validate = getattr(instance, "validate_config", None)
     if not callable(validate):
@@ -262,6 +257,7 @@ def _run_validate_config(instance: BaseModel, meta: Metadata) -> None:
 
     plan = get_model_plan(type(instance))
     safe = []
+
     for error in errors:
         secret = plan.is_secret_path(error.key) if error.key else plan.contains_secret(instance)
         message = "Invalid secret configuration value" if secret else error.message
@@ -292,7 +288,7 @@ def _config_error_leaves(group: ExceptionGroup[Exception]) -> list[ConfigError] 
     return leaves
 
 
-def _contribution_values(values: Mapping[str | KeyPath, object]) -> dict[KeyPath, object]:
+def _contribution_values(values: Mapping[str | KeyPath, Any]) -> dict[KeyPath, Any]:
     """Key a contribution by key paths, rejecting a key that is also set below another."""
     result = {to_key_path(key): value for key, value in values.items()}
     for key in result:
@@ -306,7 +302,7 @@ def _contribution_values(values: Mapping[str | KeyPath, object]) -> dict[KeyPath
     return result
 
 
-def _expand(values: Mapping[KeyPath, object]) -> dict[str, Any]:
+def _expand(values: Mapping[KeyPath, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for (*parents, leaf), value in values.items():
         cursor = result

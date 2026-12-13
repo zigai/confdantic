@@ -17,6 +17,7 @@ def test_root_export_is_the_canonical_model():
         "config_edit_path",
         "Metadata",
         "Origin",
+        "Secret",
         "SourceKind",
         "UnknownKey",
         "save",

@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import csv
+import math
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, TypeVar
-
-from pydantic import BaseModel, TypeAdapter, ValidationError
-from pydantic_core import to_jsonable_python
 
 from confdantic.duration import format_duration, parse_duration
 from confdantic.errors import (
@@ -24,19 +22,16 @@ from confdantic.formats.registry import select_formats
 from confdantic.keypath import KeyPath, to_key_path
 from confdantic.loader import load
 from confdantic.merge import collect_origins
+from confdantic.models.base import ModelValidationError
 from confdantic.persistence import ConfigFile
 from confdantic.plan import ModelPlan, get_model_plan
 from confdantic.provenance import REDACTED, SourceKind
-from confdantic.values import reveal_secrets
+from confdantic.values import ConfigValue, reveal_secrets, to_jsonable_value
 
-M = TypeVar("M", bound=BaseModel)
+M = TypeVar("M")
 
-# bool comes before int because bool is an int subclass.
-SCALAR_ADAPTERS: dict[type, TypeAdapter[Any]] = {
-    bool: TypeAdapter(bool),
-    int: TypeAdapter(int),
-    float: TypeAdapter(float),
-}
+TRUE_STRINGS = frozenset({"true", "1", "yes", "y", "t", "on"})
+FALSE_STRINGS = frozenset({"false", "0", "no", "n", "f", "off"})
 
 
 @contextmanager
@@ -62,9 +57,9 @@ def edit(path: Path | str, model: type[M]) -> Generator[M]:
 def set_key(
     path: Path | str,
     key: str | KeyPath,
-    value: Any,  # noqa: ANN401
+    value: object,
     *,
-    model: type[BaseModel] | None = None,
+    model: type[Any] | None = None,
 ) -> None:
     """Edit one key in a file, keeping its comments and layout. See `set_keys`."""
     set_keys(path, {key: value}, model=model)
@@ -74,7 +69,7 @@ def set_keys(
     path: Path | str,
     updates: Mapping[str | KeyPath, Any],
     *,
-    model: type[BaseModel] | None = None,
+    model: type[Any] | None = None,
 ) -> None:
     """Edit several keys in one atomic write, keeping comments, layout, and permissions.
 
@@ -106,17 +101,17 @@ def set_bytes(
     format: str,  # noqa: A002
     data: bytes,
     key: str | KeyPath,
-    value: Any,  # noqa: ANN401
+    value: ConfigValue | timedelta,
 ) -> bytes:
     """Edit one key in a built-in format's bytes; `format` is a name or an extension."""
     return _edit(_editor(format), data, to_key_path(key), value, coerce=True)
 
 
-def _document(plan: ModelPlan, config: BaseModel) -> dict[str, Any]:
+def _document(plan: ModelPlan[M], config: M) -> dict[str, Any]:
     return reveal_secrets(
         plan.to_document(
             # Assigned values are validated when written, so a mismatch here is not a problem.
-            config.model_dump(mode="python", warnings=False),
+            plan.dump_instance(config, warnings=False),
             model=config,
         )
     )
@@ -134,7 +129,9 @@ def _collect_changes(
             raise ConfdanticError(
                 f"Cannot remove top-level keys: {sorted(before.keys() - after.keys())}"
             )
+
         out[prefix] = dict(after)
+
         return
 
     for key, value in after.items():
@@ -145,7 +142,7 @@ def _collect_changes(
             out[(*prefix, key)] = value
 
 
-def _checked_updates(updates: Mapping[KeyPath, Any], model: type[BaseModel]) -> dict[KeyPath, Any]:
+def _checked_updates(updates: Mapping[KeyPath, Any], model: type[Any]) -> dict[KeyPath, Any]:
     """Validate each value against its field and return what should be written."""
     plan = get_model_plan(model)
     result: dict[KeyPath, Any] = {}
@@ -169,38 +166,41 @@ def _checked_updates(updates: Mapping[KeyPath, Any], model: type[BaseModel]) -> 
 
         try:
             validated = plan.validate_value(key, candidate)
-        except ValidationError as e:
+        except ModelValidationError as e:
             errors = _validation_errors(plan, key, candidate, e)
         else:
             # Python mode keeps secrets readable; JSON mode would mask them as "**********".
             dumped = reveal_secrets(adapter.dump_python(validated, mode="python"))
             dumped = plan.to_document_value_at(key, dumped, original=validated)
-            result[key] = to_jsonable_python(dumped)
+            result[key] = to_jsonable_value(dumped)
 
             continue
 
-        # Raised outside the handler so the input-bearing ValidationError is not chained.
+        # Raised outside the handler so the input-bearing validation error is not chained.
         raise ConfigValidationError(errors)
 
     return result
 
 
 def _validation_errors(
-    plan: ModelPlan, key: KeyPath, value: object, error: ValidationError
+    plan: ModelPlan[Any],
+    key: KeyPath,
+    value: object,
+    error: ModelValidationError,
 ) -> list[ConfigError]:
-    document: dict[str, object] = {key[-1]: value}
+    document: dict[str, Any] = {key[-1]: value}
     for segment in reversed(key[:-1]):
         document = {segment: document}
 
     origins = collect_origins(document, SourceKind.DEFAULT, None, plan)
     secret_keys = [name for name, origin in origins.items() if origin.raw_value == REDACTED]
     errors = []
-    for detail in error.errors():
-        error_key = plan.key_for_loc(detail["loc"], prefix=key)
+    for issue in error.issues:
+        error_key = plan.key_for_loc(issue.loc, prefix=key)
         secret = plan.is_secret_path(error_key) or any(
             name[: len(error_key)] == error_key for name in secret_keys
         )
-        message = "Invalid secret configuration value" if secret else detail["msg"]
+        message = "Invalid secret configuration value" if secret else issue.msg
         errors.append(ConfigError(message, key=error_key))
 
     return errors
@@ -225,20 +225,25 @@ def _edit(
     editor: EditableFormat,
     data: bytes,
     key: KeyPath,
-    value: Any,  # noqa: ANN401
+    value: ConfigValue | timedelta,
     *,
     coerce: bool,
 ) -> bytes:
+    encoded_value: ConfigValue
     if coerce:
-        value = _coerce_value(_existing_value(editor.decode(data), key), value)
+        encoded_value = _coerce_value(_existing_value(editor.decode(data), key), value)
+    elif isinstance(value, timedelta):
+        encoded_value = format_duration(value)
+    else:
+        encoded_value = value
 
-    result = editor.edit(data, key, value)
+    result = editor.edit(data, key, encoded_value)
     editor.decode(result)  # The rewrite must still parse.
 
     return result
 
 
-def _existing_value(document: Mapping[str, Any], segments: KeyPath) -> Any:  # noqa: ANN401
+def _existing_value(document: Mapping[str, Any], segments: KeyPath) -> object:
     current: Any = document
     for index, segment in enumerate(segments):
         if not isinstance(current, Mapping):
@@ -254,7 +259,7 @@ def _existing_value(document: Mapping[str, Any], segments: KeyPath) -> Any:  # n
     return current
 
 
-def _coerce_value(existing: Any, value: Any) -> Any:  # noqa: ANN401, PLR0911
+def _coerce_value(existing: object, value: ConfigValue | timedelta) -> ConfigValue:  # noqa: C901, PLR0911
     """Coerce a string to the type of the value it replaces; format durations canonically."""
     if isinstance(value, timedelta):
         return format_duration(value)
@@ -262,11 +267,25 @@ def _coerce_value(existing: Any, value: Any) -> Any:  # noqa: ANN401, PLR0911
     if not isinstance(value, str):
         return value
 
-    scalar = next((kind for kind in SCALAR_ADAPTERS if isinstance(existing, kind)), None)
-    if scalar is not None:
+    stripped = value.strip()
+    if isinstance(existing, bool):
+        normalized = stripped.lower()
+        if normalized in TRUE_STRINGS:
+            return True
+
+        if normalized in FALSE_STRINGS:
+            return False
+
+        return value
+
+    if isinstance(existing, int):
+        parsed_int = _parse_int_scalar(stripped)
+        return parsed_int if parsed_int is not None else value
+
+    if isinstance(existing, float):
         try:
-            return SCALAR_ADAPTERS[scalar].validate_python(value.strip())
-        except ValidationError:
+            return float(stripped)
+        except ValueError:
             return value
 
     if isinstance(existing, str):
@@ -277,6 +296,26 @@ def _coerce_value(existing: Any, value: Any) -> Any:  # noqa: ANN401, PLR0911
             return value
 
     return value
+
+
+def _parse_int_scalar(text: str) -> int | None:
+    if not text:
+        return None
+
+    try:
+        return int(text)
+    except ValueError:
+        pass
+
+    try:
+        parsed_float = float(text)
+    except ValueError:
+        return None
+
+    if math.isfinite(parsed_float) and parsed_float.is_integer():
+        return int(parsed_float)
+
+    return None
 
 
 __all__ = ["edit", "set_bytes", "set_key", "set_keys"]

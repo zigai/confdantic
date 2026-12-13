@@ -93,7 +93,7 @@ def test_origin_locations():
     document = toml.decode(b"port = 1_000\n")
     location = toml.locate(document, ["port"])
     assert location is not None
-    assert location.raw_value == "1_000"
+    assert location.raw_value == "1000"
 
 
 def test_custom_format_receives_default_render_options(tmp_path: Path):
@@ -200,3 +200,36 @@ def test_xdg_ignores_relative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     found = discover_system_file("demo", (".toml",), {"XDG_CONFIG_DIRS": f"./rel:{abs_dir}"})
     assert found == sys_file
+
+
+def test_no_config_skips_all_files_and_keeps_env_and_contributions(tmp_path: Path):
+    from dataclasses import dataclass
+
+    from confdantic import Contribution, SourceKind, load_with_metadata
+
+    @dataclass
+    class Config:
+        host: str = "127.0.0.1"
+        port: int = 8080
+
+    user_dir = tmp_path / "xdg" / "demo"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text('host = "from-user"\nport = 9999\n', encoding="utf-8")
+
+    explicit = tmp_path / "explicit.toml"
+    explicit.write_text('host = "from-file"\nport = 7777\n', encoding="utf-8")
+
+    cfg, meta = load_with_metadata(
+        Config,
+        explicit,
+        app_name="demo",
+        no_config=True,
+        env_prefix="DEMO",
+        environment={"XDG_CONFIG_HOME": str(tmp_path / "xdg"), "DEMO_HOST": "from-env"},
+        contributions=[Contribution({"port": 3000}, paths={"port": "--port"})],
+    )
+    assert cfg == Config(host="from-env", port=3000)
+    assert meta.active_files == ()
+    assert meta.where("host").source is SourceKind.ENV
+    assert meta.where("port").source is SourceKind.FLAG
+    assert meta.where("port").path == "--port"

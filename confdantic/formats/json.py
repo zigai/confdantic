@@ -42,6 +42,7 @@ def json_location(decoded: Mapping[str, Any], path: Sequence[str]) -> ValueLocat
             return None
 
     raw = current if isinstance(current, str) else json.dumps(current, ensure_ascii=False)
+
     return ValueLocation(None, raw)
 
 

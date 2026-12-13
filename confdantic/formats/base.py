@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from confdantic.formats.jsonc import CommentPosition
     from confdantic.plan import ModelPlan
     from confdantic.values import ConfigValue
+
+CommentPosition = Literal["end_of_line", "above_field"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +42,7 @@ class SupportsEncode(Protocol):
         self,
         document: Mapping[str, Any],
         *,
-        plan: ModelPlan | None,
+        plan: ModelPlan[Any] | None,
         options: RenderOptions,
     ) -> bytes: ...
 
@@ -57,16 +58,23 @@ class SupportsEdit(Protocol):
 
 
 @runtime_checkable
+class SupportsMergeAnchors(Protocol):
+    def is_merge_anchor(self, decoded: Mapping[str, Any], path: Sequence[str]) -> bool: ...
+
+
+@runtime_checkable
 class EditableFormat(Format, SupportsEdit, Protocol):
     """A format that can rewrite one key while keeping the rest of the document."""
 
 
 __all__ = [
+    "CommentPosition",
     "EditableFormat",
     "Format",
     "RenderOptions",
     "SupportsEdit",
     "SupportsEncode",
     "SupportsLocate",
+    "SupportsMergeAnchors",
     "ValueLocation",
 ]

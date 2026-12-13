@@ -3,13 +3,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-import jsonc
-from pydantic import BaseModel
-
 from confdantic.errors import MalformedDocumentError
-from confdantic.formats.base import RenderOptions, ValueLocation
+from confdantic.formats.base import CommentPosition, RenderOptions, ValueLocation
 from confdantic.formats.json import json_location, reject_duplicate_keys, reject_nonfinite
 from confdantic.formats.json_edit import edit_jsonc_bytes
 from confdantic.io import decode_utf8_sig
@@ -19,17 +17,27 @@ from confdantic.values import ConfigValue, json_default, serialize_value
 if TYPE_CHECKING:
     from confdantic.plan import ModelPlan
 
-CommentPosition = Literal["end_of_line", "above_field"]
 JsonContext: TypeAlias = tuple[
     Literal["object", "array"],
-    type[BaseModel] | None,
+    type[Any] | None,
 ]
 KEY_PATTERN = re.compile(r'^(\s*)"((?:[^"\\]|\\.)*)"\s*:')
 
 
+def _require_jsonc() -> ModuleType:
+    try:
+        import jsonc
+    except ImportError as exc:
+        raise ImportError(
+            "JSONC decoding requires 'json-with-comments'; install with 'confdantic[jsonc]'"
+        ) from exc
+
+    return jsonc
+
+
 def insert_jsonc_comments(
     json_string: str,
-    root_model: type[BaseModel],
+    root_model: type[Any],
     position: CommentPosition = "end_of_line",
 ) -> str:
     """Insert field comments into a pretty-printed JSON document."""
@@ -74,8 +82,8 @@ def insert_jsonc_comments(
 
 def _resolve_jsonc_comment(
     key: str,
-    current_model: type[BaseModel] | None,
-) -> tuple[str | None, type[BaseModel] | None]:
+    current_model: type[Any] | None,
+) -> tuple[str | None, type[Any] | None]:
     if current_model is None:
         return None, None
 
@@ -84,6 +92,7 @@ def _resolve_jsonc_comment(
         return None, None
 
     child_model = spec.nested_models[0] if len(spec.nested_models) == 1 else None
+
     return spec.get_comment(fmt="json"), child_model
 
 
@@ -114,7 +123,7 @@ def structural_chars(line: str, start: int = 0) -> list[str]:
 def apply_structural_char(
     stack: list[JsonContext],
     char: str,
-    open_model: type[BaseModel] | None,
+    open_model: type[Any] | None,
     is_value_open: bool,
 ) -> None:
     """Update JSON context while walking a structural character."""
@@ -138,12 +147,13 @@ class JSONC:
         self.encoding = encoding
 
     def decode(self, data: bytes) -> Mapping[str, Any]:
+        jsonc_mod = _require_jsonc()
         text = decode_utf8_sig(data) if self.encoding == "utf-8-sig" else data.decode(self.encoding)
         if not text.strip():
             raise MalformedDocumentError("JSONC document cannot be empty")
 
         try:
-            document = jsonc.loads(
+            document = jsonc_mod.loads(
                 text,
                 object_pairs_hook=reject_duplicate_keys,
                 parse_constant=reject_nonfinite,
@@ -162,7 +172,11 @@ class JSONC:
         raise MalformedDocumentError("Invalid JSONC document")
 
     def encode(
-        self, document: Mapping[str, Any], *, plan: ModelPlan | None, options: RenderOptions
+        self,
+        document: Mapping[str, Any],
+        *,
+        plan: ModelPlan[Any] | None,
+        options: RenderOptions,
     ) -> bytes:
         serialized = serialize_value(dict(document), options.serialize_unsupported)
         text = json.dumps(serialized, indent=options.indent, default=json_default, allow_nan=False)

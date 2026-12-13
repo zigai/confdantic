@@ -1,12 +1,9 @@
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Mapping, Sequence
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
-
-import tomlkit
-import tomlkit.exceptions
-from tomlkit.container import Container
-from tomlkit.items import AbstractTable, AoT, Array, Item, Table
 
 from confdantic.errors import InvalidKeyPathError, MalformedDocumentError
 from confdantic.formats.base import RenderOptions, ValueLocation
@@ -18,15 +15,30 @@ if TYPE_CHECKING:
     from confdantic.plan import ModelPlan
 
 
-def set_comment(item: Item, comment: str) -> None:
+def _require_tomlkit() -> ModuleType:
+    try:
+        import tomlkit
+    except ImportError as exc:
+        raise ImportError(
+            "TOML writing and editing require 'tomlkit'; install with 'confdantic[toml]'"
+        ) from exc
+
+    return tomlkit
+
+
+def set_comment(item: Any, comment: str) -> None:  # noqa: ANN401
     """Attach a comment, using the first table header for arrays of tables."""
+    from tomlkit.items import AoT, Array, Table
+
     if isinstance(item, (Array, AoT)) and item and isinstance(item[0], Table):
         item[0].comment(comment)
     else:
         item.comment(comment)
 
 
-def _add_plan_comments(document: Any, plan: ModelPlan) -> None:  # noqa: ANN401
+def _add_plan_comments(document: Any, plan: ModelPlan[Any]) -> None:  # noqa: ANN401
+    from tomlkit.items import AoT, Array, Table
+
     for key, spec in plan.by_key.items():
         try:
             item = document.item(key)
@@ -49,13 +61,16 @@ def _add_plan_comments(document: Any, plan: ModelPlan) -> None:  # noqa: ANN401
 
 
 def _get_child(mapping: Any, key: str) -> Any:  # noqa: ANN401
-    if isinstance(mapping, (Container, AbstractTable)):
-        return mapping.item(key) if key in mapping else None
+    item_getter = getattr(mapping, "item", None)
+    if callable(item_getter) and isinstance(mapping, Mapping):
+        return item_getter(key) if key in mapping else None
 
     if isinstance(mapping, Mapping):
         return mapping.get(key)
-    if isinstance(mapping, (list, Array, AoT)) and key.isdigit() and int(key) < len(mapping):
+
+    if isinstance(mapping, list) and key.isdigit() and int(key) < len(mapping):
         return mapping[int(key)]
+
     return None
 
 
@@ -65,8 +80,8 @@ class TOML:
 
     def decode(self, data: bytes) -> Mapping[str, Any]:
         try:
-            doc = tomlkit.loads(decode_utf8_sig(data))
-        except (tomlkit.exceptions.TOMLKitError, TypeError, ValueError, IndexError):
+            doc = tomllib.loads(decode_utf8_sig(data))
+        except (tomllib.TOMLDecodeError, TypeError, ValueError):
             pass
         else:
             return doc
@@ -74,8 +89,13 @@ class TOML:
         raise MalformedDocumentError("Invalid TOML document")
 
     def encode(
-        self, document: Mapping[str, Any], *, plan: ModelPlan | None, options: RenderOptions
+        self,
+        document: Mapping[str, Any],
+        *,
+        plan: ModelPlan[Any] | None,
+        options: RenderOptions,
     ) -> bytes:
+        tomlkit = _require_tomlkit()
         serialized = _without_none(serialize_value(dict(document), options.serialize_unsupported))
         if not isinstance(serialized, dict):
             raise TypeError("TOML encoding requires a mapping")
@@ -97,9 +117,11 @@ class TOML:
                 return None
 
             current = value
+
+        as_string = getattr(current, "as_string", None)
         raw = (
-            current.as_string().strip()
-            if isinstance(current, Item) and not isinstance(current, str)
+            str(as_string()).strip()
+            if callable(as_string) and not isinstance(current, str)
             else str(current)
         )
 
@@ -109,21 +131,28 @@ class TOML:
         if not path:
             raise InvalidKeyPathError("Invalid empty key path")
 
-        doc = self.decode(data)
-        current: Any = doc
-        for segment in path[:-1]:
-            if segment not in current:
-                current[segment] = tomlkit.table()
-            elif not isinstance(current[segment], Mapping):
-                raise InvalidKeyPathError(
-                    f"Cannot traverse non-object at segment '{segment}' in key path"
-                )
+        tomlkit = _require_tomlkit()
+        try:
+            doc = tomlkit.loads(decode_utf8_sig(data))
+        except (tomlkit.exceptions.TOMLKitError, TypeError, ValueError, IndexError):
+            pass
+        else:
+            current: Any = doc
+            for segment in path[:-1]:
+                if segment not in current:
+                    current[segment] = tomlkit.table()
+                elif not isinstance(current[segment], Mapping):
+                    raise InvalidKeyPathError(
+                        f"Cannot traverse non-object at segment '{segment}' in key path"
+                    )
 
-            current = current[segment]
+                current = current[segment]
 
-        current[path[-1]] = value
+            current[path[-1]] = value
 
-        return tomlkit.dumps(doc).encode("utf-8")
+            return tomlkit.dumps(doc).encode("utf-8")
+
+        raise MalformedDocumentError("Invalid TOML document")
 
 
 def _without_none(value: Any) -> Any:  # noqa: ANN401

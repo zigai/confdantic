@@ -4,13 +4,12 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import BaseModel, ConfigDict
-from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from confdantic.formats import json as json_format
 from confdantic.formats import jsonc as jsonc_format
 from confdantic.formats import toml as toml_format
 from confdantic.formats import yaml as yaml_format
-from confdantic.formats.base import RenderOptions
+from confdantic.formats.base import CommentPosition, RenderOptions
 from confdantic.loader import load as load_layers
 from confdantic.persistence import atomic_write_bytes, builtin_writer, encode_model
 from confdantic.persistence import init as init_file
@@ -18,7 +17,7 @@ from confdantic.persistence import save as save_file
 from confdantic.plan import get_model_plan
 
 if TYPE_CHECKING:
-    from confdantic.formats.jsonc import CommentPosition
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 
 class Confdantic(BaseModel):

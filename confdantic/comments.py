@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
-
-from pydantic.fields import FieldInfo
+from typing import Any, Literal
 
 from confdantic.annotations import literal_choices
 
@@ -14,12 +12,14 @@ def sanitize_comment(comment: str) -> str:
 
 
 def get_comment(
-    field: FieldInfo,
+    field: Any,  # noqa: ANN401
     fmt: CommentFormat,
     add_choices: bool = True,
 ) -> str | None:
     """Build a field comment from its description and documented literal choices."""
-    choices = literal_choices(field.annotation) if add_choices else None
+    annotation = getattr(field, "annotation", None)
+    description = getattr(field, "description", None)
+    choices = literal_choices(annotation) if add_choices else None
     formatted_choices: list[str] = []
     if choices:
         for choice in choices:
@@ -30,10 +30,10 @@ def get_comment(
                 formatted_choices.append(str(choice))
 
     choices_comment = "choices: " + ", ".join(formatted_choices) if formatted_choices else None
-    if not field.description:
+    if not description:
         return choices_comment
 
-    comment = sanitize_comment(field.description)
+    comment = sanitize_comment(description)
     if choices_comment:
         comment += " | " + choices_comment
 

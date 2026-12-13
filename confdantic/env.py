@@ -5,8 +5,6 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
-
 from confdantic.annotations import unwrap_optional
 from confdantic.keypath import KeyPath
 from confdantic.plan import FieldSpec, ModelPlan, get_model_plan
@@ -24,7 +22,7 @@ class EnvVar:
     secret: bool
 
 
-def env_vars(model: type[BaseModel], prefix: str = "") -> tuple[EnvVar, ...]:
+def env_vars(model: type[Any], prefix: str = "") -> tuple[EnvVar, ...]:
     """List the variables `load(model, env_prefix=prefix)` reads, in declaration order."""
     normalized = _normalize_prefix(prefix)
     result: list[EnvVar] = []
@@ -45,7 +43,7 @@ def env_vars(model: type[BaseModel], prefix: str = "") -> tuple[EnvVar, ...]:
 
 
 def bind_environment(
-    plan: ModelPlan, environment: Mapping[str, str], prefix: str
+    plan: ModelPlan[Any], environment: Mapping[str, str], prefix: str
 ) -> tuple[dict[str, Any], dict[KeyPath, Origin]]:
     """Read bound variables into a config-keyed layer and its origins."""
     normalized = _normalize_prefix(prefix)
@@ -60,10 +58,14 @@ def bind_environment(
         raw = environment[name]
         secret = plan.is_secret_path(key)
         origin = Origin(key, SourceKind.ENV, name, None, REDACTED if secret else raw)
+
         if spec.is_sequence:
-            value = next(csv.reader([raw.strip()], skipinitialspace=True)) if raw.strip() else []
+            value: Any = (
+                next(csv.reader([raw.strip()], skipinitialspace=True)) if raw.strip() else []
+            )
         else:
-            value = raw.strip() if unwrap_optional(spec.field_info.annotation) is bool else raw
+            value = raw.strip() if unwrap_optional(spec.annotation) is bool else raw
+
         *parents, leaf = key
         cursor = values
         for segment in parents:
@@ -112,7 +114,9 @@ def _env_decodable(spec: FieldSpec) -> bool:
 
 
 def _bindable_fields(
-    plan: ModelPlan, prefix: KeyPath = (), active: frozenset[type[BaseModel]] = frozenset()
+    plan: ModelPlan[Any],
+    prefix: KeyPath = (),
+    active: frozenset[type[Any]] = frozenset(),
 ) -> Iterator[tuple[KeyPath, FieldSpec]]:
     """Yield `(key, field)` pairs, descending into single nested models."""
     if plan.model in active:

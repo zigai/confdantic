@@ -14,6 +14,7 @@ from confdantic.io import decode_utf8_sig
 def edit_jsonc_bytes(data: bytes, path: Sequence[str], value: Any) -> bytes:  # noqa: ANN401
     """Edit the value at `path` in JSON or JSONC bytes, preserving comments and formatting."""
     text = decode_utf8_sig(data)
+
     if not path:
         raise InvalidKeyPathError("Invalid empty key path")
 

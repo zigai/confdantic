@@ -8,21 +8,20 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from filelock import FileLock
-from pydantic import BaseModel, SecretBytes, SecretStr, ValidationError
-
 from confdantic.errors import (
     ConfdanticError,
     ConfigError,
     ConfigValidationError,
     UnsupportedFormatError,
 )
-from confdantic.formats.base import Format, RenderOptions, SupportsEncode
-from confdantic.formats.jsonc import CommentPosition
+from confdantic.formats.base import CommentPosition, Format, RenderOptions, SupportsEncode
 from confdantic.formats.registry import BUILTIN_FORMATS, format_for_path, select_formats
 from confdantic.io import read_bounded_bytes
 from confdantic.keypath import KeyPath
+from confdantic.models.base import ModelValidationError
+from confdantic.models.dispatch import is_model_instance, is_model_type
 from confdantic.plan import ModelPlan, get_model_plan
+from confdantic.secret import is_secret_value
 from confdantic.values import reveal_secrets
 
 SCHEMA_DIRECTIVES = {
@@ -38,12 +37,15 @@ class ConfigFile:
     """
 
     def __init__(self, path: Path | str) -> None:
+        from filelock import FileLock
+
         self.path = resolve_target(path)
         self.lock = FileLock(self.path.parent / f".{self.path.name}.lock")
 
     def __enter__(self) -> Self:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock.acquire()
+
         return self
 
     def __exit__(
@@ -133,10 +135,10 @@ def atomic_write_bytes(
     ConfigFile(path).write(data, overwrite=overwrite, mode=mode)
 
 
-def encode_model(config: BaseModel, writer: Format, options: RenderOptions) -> bytes:
+def encode_model(config: Any, writer: Format, options: RenderOptions) -> bytes:  # noqa: ANN401
     """Encode a model under its config keys, with secret values revealed."""
     plan = get_model_plan(type(config))
-    dump = config.model_dump(mode="python")
+    dump = plan.dump_instance(config)
 
     return _encode(writer, plan.to_document(reveal_secrets(dump), model=config), plan, options)
 
@@ -146,7 +148,7 @@ def builtin_writer(format_name: str) -> Format:
 
 
 def save(
-    config: BaseModel,
+    config: Any,  # noqa: ANN401
     path: Path | str,
     *,
     overwrite: bool = True,
@@ -163,8 +165,8 @@ def save(
     `comments=None` writes comments wherever the format supports them. A symlink
     is followed. An existing file keeps its permission bits; `mode` applies to a new one.
     """
-    if not isinstance(config, BaseModel):
-        raise TypeError("save() expects a BaseModel instance as first argument")
+    if not is_model_instance(config):
+        raise TypeError("save() expects a dataclass or BaseModel instance as first argument")
 
     target_path = resolve_target(path)
     writer = _writer(target_path, formats)
@@ -177,7 +179,7 @@ def save(
 
 
 def init(
-    model: type[BaseModel],
+    model: type[Any],
     path: Path | str,
     *,
     overwrite: bool = False,
@@ -190,8 +192,8 @@ def init(
 
     A symlink is followed. A replaced file keeps its permission bits.
     """
-    if not (isinstance(model, type) and issubclass(model, BaseModel)):
-        raise TypeError("init() requires a BaseModel subclass as first argument")
+    if not is_model_type(model):
+        raise TypeError("init() requires a dataclass or BaseModel class as first argument")
 
     target_path = resolve_target(path)
     if not overwrite and target_path.exists():
@@ -238,7 +240,10 @@ def _comments_for(writer: Format, comments: bool | None) -> bool:
 
 
 def _encode(
-    writer: Format, document: Mapping[str, Any], plan: ModelPlan, options: RenderOptions
+    writer: Format,
+    document: Mapping[str, Any],
+    plan: ModelPlan[Any],
+    options: RenderOptions,
 ) -> bytes:
     if not isinstance(writer, SupportsEncode):
         raise UnsupportedFormatError(f"Format '{writer.name}' does not support writing")
@@ -251,26 +256,26 @@ def _encode(
     return writer.encode(document, plan=plan, options=options)
 
 
-def _template_document(plan: ModelPlan) -> dict[str, Any]:
+def _template_document(plan: ModelPlan[Any]) -> dict[str, Any]:
     """Defaults without secrets; fails only when a non-secret required field has no default."""
     defaults = plan.default_document()
     errors: list[ConfigError] = []
     try:
         instance = plan.validate_document(defaults)
-    except ValidationError as e:
-        for error in e.errors():
-            key = plan.key_for_loc(error["loc"])
+    except ModelValidationError as e:
+        for issue in e.issues:
+            key = plan.key_for_loc(issue.loc)
             if not plan.is_secret_path(key):
                 message = (
                     "Configuration validation failed"
                     if not key and plan.contains_secret(defaults)
-                    else error["msg"]
+                    else issue.msg
                 )
                 errors.append(ConfigError(message, key=key))
     else:
-        defaults = plan.to_document(instance.model_dump(mode="python"), model=instance)
+        defaults = plan.to_document(plan.dump_instance(instance), model=instance)
         for spec in plan.fields.values():
-            if spec.field_info.annotation is Any or spec.entry_type is Any:
+            if spec.annotation is Any or spec.entry_type is Any:
                 defaults[spec.key] = getattr(instance, spec.name)
 
     if errors:
@@ -280,15 +285,17 @@ def _template_document(plan: ModelPlan) -> dict[str, Any]:
 
 
 def _without_secrets(
-    document: Mapping[str, Any], plan: ModelPlan, prefix: KeyPath = ()
+    document: Mapping[str, Any],
+    plan: ModelPlan[Any],
+    prefix: KeyPath = (),
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in document.items():
         path = (*prefix, key)
-        if plan.is_secret_path(path) or isinstance(value, (SecretStr, SecretBytes)):
+        if plan.is_secret_path(path) or is_secret_value(value):
             continue
 
-        if isinstance(value, BaseModel):
+        if is_model_instance(value):
             child_plan = get_model_plan(type(value))
             raw = {spec.key: getattr(value, spec.name) for spec in child_plan.fields.values()}
             result[key] = _without_secrets(raw, child_plan)

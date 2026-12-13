@@ -1,16 +1,10 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping, Sequence
 from io import StringIO
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
-
-from ruamel.yaml import YAML as RuamelYAML  # noqa: N811
-from ruamel.yaml import YAMLError
-from ruamel.yaml.comments import CommentedMap, CommentedSeq
-from ruamel.yaml.constructor import DuplicateKeyError
-from ruamel.yaml.nodes import MappingNode, Node, SequenceNode
-from ruamel.yaml.scalarstring import DoubleQuotedScalarString
-from ruamel.yaml.util import load_yaml_guess_indent
 
 from confdantic.errors import InvalidKeyPathError, MalformedDocumentError, MultipleDocumentsError
 from confdantic.formats.base import RenderOptions, ValueLocation
@@ -22,8 +16,22 @@ if TYPE_CHECKING:
     from confdantic.plan import ModelPlan
 
 
-def commented_value(value: Any, plan: ModelPlan | None) -> Any:  # noqa: ANN401
+def _require_ruamel() -> ModuleType:
+    try:
+        import ruamel.yaml
+    except ImportError as exc:
+        raise ImportError(
+            "YAML support requires 'ruamel-yaml'; install with 'confdantic[yaml]'"
+        ) from exc
+
+    return ruamel.yaml
+
+
+def commented_value(value: Any, plan: ModelPlan[Any] | None) -> Any:  # noqa: ANN401
     """Wrap a config-keyed document in ruamel containers with field comments attached."""
+    _require_ruamel()
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+
     if isinstance(value, dict):
         result = CommentedMap()
         for key, child in value.items():
@@ -53,7 +61,11 @@ class YAML:
     extensions = (".yaml", ".yml")
 
     def decode(self, data: bytes) -> Mapping[str, Any]:
-        yaml = RuamelYAML()
+        ruamel_yaml = _require_ruamel()
+        from ruamel.yaml.constructor import DuplicateKeyError
+        from ruamel.yaml.nodes import MappingNode
+
+        yaml = ruamel_yaml.YAML()
         yaml.preserve_quotes = True
         try:
             nodes = list(yaml.compose_all(decode_utf8_sig(data)))
@@ -69,7 +81,7 @@ class YAML:
             document = yaml.constructor.construct_document(nodes[0])
         except DuplicateKeyError:
             message = "Duplicate key in YAML document"
-        except (YAMLError, TypeError, ValueError, IndexError):
+        except (ruamel_yaml.YAMLError, TypeError, ValueError, IndexError):
             message = "Invalid YAML document"
         else:
             return document
@@ -77,14 +89,20 @@ class YAML:
         raise MalformedDocumentError(message)
 
     def encode(
-        self, document: Mapping[str, Any], *, plan: ModelPlan | None, options: RenderOptions
+        self,
+        document: Mapping[str, Any],
+        *,
+        plan: ModelPlan[Any] | None,
+        options: RenderOptions,
     ) -> bytes:
+        ruamel_yaml = _require_ruamel()
         serialized = _quote_next_line(
             serialize_value(dict(document), options.serialize_unsupported)
         )
         if options.comments:
             serialized = commented_value(serialized, plan)
-        yaml = RuamelYAML()
+
+        yaml = ruamel_yaml.YAML()
         yaml.indent(mapping=2, sequence=4, offset=2)
         yaml.preserve_quotes = True
         stream = StringIO()
@@ -96,11 +114,18 @@ class YAML:
         if not path:
             return None
 
+        commented_map_cls: type[Any] | None = None
+        commented_seq_cls: type[Any] | None = None
+        if "ruamel.yaml.comments" in sys.modules:
+            comments_mod = sys.modules["ruamel.yaml.comments"]
+            commented_map_cls = getattr(comments_mod, "CommentedMap", None)
+            commented_seq_cls = getattr(comments_mod, "CommentedSeq", None)
+
         current: Any = decoded
         line: int | None = None
         for segment in path:
             if isinstance(current, Mapping) and segment in current:
-                if isinstance(current, CommentedMap):
+                if commented_map_cls is not None and isinstance(current, commented_map_cls):
                     try:
                         position = current.lc.key(segment) or current.lc.value(segment)
                     except KeyError:
@@ -112,7 +137,7 @@ class YAML:
                 current = current[segment]
             elif isinstance(current, list) and segment.isdigit() and int(segment) < len(current):
                 index = int(segment)
-                if isinstance(current, CommentedSeq):
+                if commented_seq_cls is not None and isinstance(current, commented_seq_cls):
                     try:
                         position = current.lc.item(index)
                     except KeyError:
@@ -129,8 +154,10 @@ class YAML:
 
     def is_merge_anchor(self, decoded: Mapping[str, Any], path: Sequence[str]) -> bool:
         """Whether this mapping key defines an anchor referenced by a YAML merge."""
-        if not path:
+        if not path or "ruamel.yaml.comments" not in sys.modules:
             return False
+
+        from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
         current: Any = decoded
         for segment in path:
@@ -138,6 +165,7 @@ class YAML:
                 return False
 
             current = current[segment]
+
         if not isinstance(current, (CommentedMap, CommentedSeq)) or not current.anchor.value:
             return False
 
@@ -165,8 +193,12 @@ class YAML:
         if not path:
             raise InvalidKeyPathError("Invalid empty key path")
 
+        ruamel_yaml = _require_ruamel()
+        from ruamel.yaml.comments import CommentedMap
+        from ruamel.yaml.util import load_yaml_guess_indent
+
         self.decode(data)
-        yaml = RuamelYAML()
+        yaml = ruamel_yaml.YAML()
         yaml.preserve_quotes = True
         doc, indent, offset = load_yaml_guess_indent(decode_utf8_sig(data), yaml=yaml)
         if indent is not None:
@@ -191,6 +223,8 @@ class YAML:
 
 
 def _quote_next_line(value: Any) -> Any:  # noqa: ANN401
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+
     # ruamel writes NEL (U+0085) inside a single-quoted scalar as a line break,
     # so the value would not read back; only double quotes escape it as `\N`.
     if isinstance(value, str):
@@ -205,7 +239,9 @@ def _quote_next_line(value: Any) -> Any:  # noqa: ANN401
     return value
 
 
-def _check_nodes(node: Node, active: set[int], visited: set[int]) -> None:
+def _check_nodes(node: Any, active: set[int], visited: set[int]) -> None:  # noqa: ANN401
+    from ruamel.yaml.nodes import MappingNode, SequenceNode
+
     if id(node) in active:
         raise MalformedDocumentError("Recursive YAML aliases are not supported")
 
@@ -213,6 +249,7 @@ def _check_nodes(node: Node, active: set[int], visited: set[int]) -> None:
         return
 
     active.add(id(node))
+
     if isinstance(node, MappingNode):
         for key, value in node.value:
             if key.tag not in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"):

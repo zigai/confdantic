@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from confdantic.confdantic import Confdantic
+from typing import TYPE_CHECKING, Any
+
 from confdantic.discovery import config_edit_path
 from confdantic.duration import Duration, parse_duration
 from confdantic.editing import edit, set_bytes, set_key, set_keys
@@ -25,6 +26,25 @@ from confdantic.loader import Contribution, load, load_with_metadata
 from confdantic.persistence import init, save
 from confdantic.provenance import Metadata, Origin, SourceKind, UnknownKey
 from confdantic.schema import schema
+from confdantic.secret import Secret
+
+if TYPE_CHECKING:
+    from confdantic.confdantic import Confdantic
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    if name == "Confdantic":
+        try:
+            from confdantic.confdantic import Confdantic as ConfdanticModel
+        except ImportError as exc:
+            raise ImportError(
+                "'Confdantic' requires 'pydantic'; install with 'confdantic[pydantic]'"
+            ) from exc
+
+        return ConfdanticModel
+
+    raise AttributeError(f"module 'confdantic' has no attribute {name!r}")
+
 
 __all__ = [
     "Confdantic",
@@ -44,6 +64,7 @@ __all__ = [
     "MultipleDocumentsError",
     "NoFormatsError",
     "Origin",
+    "Secret",
     "SourceKind",
     "UnknownKey",
     "UnknownKeyError",

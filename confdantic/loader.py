@@ -329,6 +329,7 @@ def load_with_metadata(
     path: str | Path | None = None,
     *,
     missing_ok: bool = False,
+    no_config: bool = False,
     app_name: str | None = None,
     formats: Sequence[str | Format] = (),
     env_prefix: str = "",
@@ -344,6 +345,8 @@ def load_with_metadata(
     Precedence, lowest first: defaults, system file, user file, `path` (or stdin
     for `"-"`), environment, then `contributions` in order. With one format selected,
     `path` is read in it whatever its suffix; with several, the suffix picks one.
+    Pass `no_config=True` to skip all file loading while still applying defaults,
+    environment variables, and `contributions`.
     """
     if max_file_size <= 0:
         raise ValueError("max_file_size must be positive")
@@ -356,10 +359,10 @@ def load_with_metadata(
     if defaults is not None and not isinstance(defaults, model):
         raise TypeError(f"defaults must be an instance of {model.__name__}")
 
-    if (path is not None or app_name is not None) and not formats:
+    if not no_config and (path is not None or app_name is not None) and not formats:
         raise NoFormatsError("formats must be specified when reading files")
 
-    selected = select_formats(formats)
+    selected = () if no_config else select_formats(formats)
     resolution = Resolution(
         model,
         selected,
@@ -368,7 +371,7 @@ def load_with_metadata(
         stdin,
     )
     resolution.apply_defaults(defaults)
-    if app_name is not None:
+    if not no_config and app_name is not None:
         extensions = discovery_extensions(selected)
         system = discover_system_file(app_name, extensions, resolution.environment)
         if system is not None:
@@ -378,7 +381,7 @@ def load_with_metadata(
         if user is not None:
             resolution.apply_file(user, SourceKind.USER)
 
-    if path is not None:
+    if not no_config and path is not None:
         source = SourceKind.STDIN if str(path) == "-" else SourceKind.FILE
         resolution.apply_file(path, source, missing_ok=missing_ok)
 
@@ -393,6 +396,7 @@ def load(
     path: str | Path | None = None,
     *,
     missing_ok: bool = False,
+    no_config: bool = False,
     app_name: str | None = None,
     formats: Sequence[str | Format] = (),
     env_prefix: str = "",
@@ -408,6 +412,7 @@ def load(
         model,
         path,
         missing_ok=missing_ok,
+        no_config=no_config,
         app_name=app_name,
         formats=formats,
         env_prefix=env_prefix,

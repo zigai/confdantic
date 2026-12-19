@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -181,6 +182,7 @@ def test_json5_is_not_a_format(tmp_path: Path):
         load(Config, path, formats=("json5",))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not use XDG folders")
 def test_xdg_ignores_relative_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from confdantic.discovery import discover_system_file, user_root
 

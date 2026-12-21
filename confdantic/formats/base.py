@@ -4,6 +4,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from confdantic.errors import MalformedDocumentError
+
 if TYPE_CHECKING:
     from confdantic.plan import ModelPlan
     from confdantic.values import ConfigValue
@@ -67,7 +69,29 @@ class EditableFormat(Format, SupportsEdit, Protocol):
     """A format that can rewrite one key while keeping the rest of the document."""
 
 
+MAX_DOCUMENT_DEPTH = 256
+
+
+def check_nesting_depth(document: object, format_name: str) -> None:
+    """Reject documents nested beyond `MAX_DOCUMENT_DEPTH` levels."""
+    stack: list[tuple[object, int]] = [(document, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > MAX_DOCUMENT_DEPTH:
+            raise MalformedDocumentError(
+                f"{format_name} document exceeds maximum nesting depth of {MAX_DOCUMENT_DEPTH}"
+            )
+
+        if isinstance(current, Mapping):
+            next_depth = depth + 1
+            stack.extend((value, next_depth) for value in current.values())
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            stack.extend((item, next_depth) for item in current)
+
+
 __all__ = [
+    "MAX_DOCUMENT_DEPTH",
     "CommentPosition",
     "EditableFormat",
     "Format",
@@ -77,4 +101,5 @@ __all__ = [
     "SupportsLocate",
     "SupportsMergeAnchors",
     "ValueLocation",
+    "check_nesting_depth",
 ]

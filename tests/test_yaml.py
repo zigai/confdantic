@@ -1,7 +1,8 @@
+import pytest
 import yaml
 from pydantic import BaseModel, Field
 
-from confdantic import Confdantic
+from confdantic import Confdantic, MalformedDocumentError, load, save
 from tests.models import ExampleModel
 
 
@@ -99,3 +100,51 @@ def test_save_yaml_with_optional_nested_comments(tmp_path):
     assert "nested:  # Optional nested config" in content
     assert "retries: 5" in content
     assert "# Number of retries" in content
+
+
+def test_save_yaml_rejects_sets_and_non_string_keys_without_opt_in(tmp_path):
+    class SetConfig(BaseModel):
+        ports: set[int] = Field(default_factory=lambda: {8080, 9090})
+
+    class IntKeyConfig(BaseModel):
+        names: dict[int, str] = {80: "http"}
+
+    set_path = tmp_path / "sets.yaml"
+    with pytest.raises(TypeError):
+        save(SetConfig(), set_path)
+    assert not set_path.exists()
+
+    save(SetConfig(), set_path, serialize_unsupported=True)
+    assert load(SetConfig, set_path, formats=("yaml",), environment={}) == SetConfig()
+
+    map_path = tmp_path / "int_keys.yaml"
+    with pytest.raises(TypeError):
+        save(IntKeyConfig(), map_path)
+    assert not map_path.exists()
+
+    save(IntKeyConfig(), map_path, serialize_unsupported=True)
+    assert load(IntKeyConfig, map_path, formats=("yaml",), environment={}) == IntKeyConfig()
+
+
+@pytest.mark.parametrize("document", ["!!set\n? port\n", "!!omap\n- port: 1\n"])
+def test_load_yaml_rejects_non_mapping_tagged_roots(tmp_path, document):
+    class Config(BaseModel):
+        port: int = 8080
+
+    path = tmp_path / "tagged.yaml"
+    path.write_text(document, encoding="utf-8")
+
+    with pytest.raises(MalformedDocumentError, match="mapping"):
+        load(Config, path, formats=("yaml",), environment={})
+
+
+def test_edit_yaml_rejects_sets_and_unsupported_values():
+    from uuid import UUID
+
+    from confdantic.editing import set_bytes
+
+    with pytest.raises(TypeError):
+        set_bytes("yaml", b"a: 1\n", "b", {1, 2})
+
+    with pytest.raises(TypeError):
+        set_bytes("yaml", b"a: 1\n", "b", UUID("12345678-1234-5678-1234-567812345678"))

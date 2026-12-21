@@ -113,26 +113,28 @@ def extract_nested_models(  # noqa: C901
 
 
 def is_sequence_type(annotation: object) -> bool:
-    return get_origin(unwrap_optional(annotation)) in SEQUENCE_ORIGINS
+    inner = unwrap_optional(annotation)
+    return (get_origin(inner) or inner) in SEQUENCE_ORIGINS
 
 
 def is_mapping_type(annotation: object) -> bool:
-    return get_origin(unwrap_optional(annotation)) in MAPPING_ORIGINS
+    inner = unwrap_optional(annotation)
+    return (get_origin(inner) or inner) in MAPPING_ORIGINS
 
 
 def entry_type(annotation: object) -> object:
     """Return the value type of a mapping or homogeneous sequence annotation."""
     inner = unwrap_optional(annotation)
-    origin = get_origin(inner)
+    origin = get_origin(inner) or inner
     args = get_args(inner)
     if origin in MAPPING_ORIGINS:
-        return args[1] if len(args) == 2 else None
+        return Any if not args else (args[1] if len(args) == 2 else None)
 
     if origin is tuple:
-        return args[0] if len(args) == 2 and args[1] is Ellipsis else None
+        return Any if not args else (args[0] if len(args) == 2 and args[1] is Ellipsis else None)
 
     if origin in SEQUENCE_ORIGINS:
-        return args[0] if len(args) == 1 else None
+        return Any if not args else (args[0] if len(args) == 1 else None)
 
     return None
 

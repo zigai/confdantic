@@ -3,12 +3,15 @@ from __future__ import annotations
 import io
 import json
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Never
 
 import pytest
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -36,6 +39,7 @@ from confdantic import (
     load,
     load_with_metadata,
     save,
+    schema,
 )
 from confdantic.plan import get_model_plan
 
@@ -1154,3 +1158,207 @@ def test_validate_config_keeps_a_plain_exception_message():
 
     with pytest.raises(ConfigValidationError, match="port too high"):
         load(Limited, environment={})
+
+
+def test_bare_container_fields_keep_nested_values(tmp_path: Path):
+    class Config(BaseModel):
+        database: dict = {}
+        items: list = []
+        mapping: Mapping | None = None
+        seq: Sequence = ()
+
+    @dataclass
+    class DataclassConfig:
+        database: dict = field(default_factory=dict)
+        items: list = field(default_factory=list)
+        mapping: Mapping | None = None
+        seq: Sequence = ()
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "database": {"host": "h", "nested": {"k": 1}},
+                "items": [{"a": 1}],
+                "mapping": {"x": [1, 2]},
+                "seq": ["u", "v"],
+            }
+        )
+    )
+
+    for model_cls in (Config, DataclassConfig):
+        config = load(
+            model_cls,
+            path,
+            formats=("json",),
+            strict=True,
+            env_prefix="APP",
+            environment={"APP_SEQ": "one,two"},
+        )
+        assert config.database == {"host": "h", "nested": {"k": 1}}
+        assert config.items == [{"a": 1}]
+        assert config.mapping == {"x": [1, 2]}
+        assert list(config.seq) == ["one", "two"]
+
+
+def test_plain_pydantic_aliases_act_as_config_keys(tmp_path: Path):
+    class Config(BaseModel):
+        database_url: str = Field("sqlite://", alias="db_url")
+        retry: int = Field(1, alias="ignored_retry", validation_alias="retry_count")
+        mode: str = Field(
+            "fast", alias="ignored_mode", validation_alias=AliasChoices("run_mode", "legacy_mode")
+        )
+
+    path = tmp_path / "config.toml"
+    path.write_text('db_url = "postgres://db"\nretry_count = 4\nlegacy_mode = "safe"\n')
+
+    loaded = load(Config, path, formats=("toml",), strict=True, environment={})
+    assert loaded.database_url == "postgres://db"
+    assert loaded.retry == 4
+    assert loaded.mode == "safe"
+
+    out = tmp_path / "saved.toml"
+    save(loaded, out)
+    saved_text = out.read_text(encoding="utf-8")
+    assert 'db_url = "postgres://db"' in saved_text
+    assert "retry_count = 4" in saved_text
+    assert 'run_mode = "safe"' in saved_text
+
+    generated = schema(Config)
+    assert {"db_url", "retry_count", "run_mode"} <= set(generated["properties"])
+    assert "database_url" not in generated["properties"]
+    assert "ignored_retry" not in generated["properties"]
+    assert "ignored_mode" not in generated["properties"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not use XDG folders")
+def test_relative_xdg_dirs_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    class Config(BaseModel):
+        host: str = "default"
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "relsys" / "app").mkdir(parents=True)
+    (tmp_path / "relsys" / "app" / "config.toml").write_text('host = "planted-sys"\n')
+    (tmp_path / "relhome" / "app").mkdir(parents=True)
+    (tmp_path / "relhome" / "app" / "config.toml").write_text('host = "planted-home"\n')
+    (tmp_path / "realhome").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "realhome"))
+
+    config = load(
+        Config,
+        app_name="app",
+        formats=("toml",),
+        environment={"XDG_CONFIG_DIRS": "relsys", "XDG_CONFIG_HOME": "relhome"},
+    )
+    assert config.host == "default"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX HOME password database fallback")
+def test_empty_home_uses_passwd_not_filesystem_root(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    path = config_edit_path(app_name="myapp", formats=("toml",))
+    assert path != Path("/.config/myapp/config.toml")
+    assert path.is_absolute()
+
+
+def test_broken_discovered_symlink_raises_value_error(tmp_path: Path):
+    class Config(BaseModel):
+        host: str = "default"
+
+    user_app = tmp_path / "user" / "app"
+    user_app.mkdir(parents=True)
+    (user_app / "config.toml").symlink_to(tmp_path / "missing.toml")
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        load(
+            Config,
+            app_name="app",
+            formats=("toml",),
+            environment=config_dirs(tmp_path / "none", tmp_path / "user"),
+        )
+
+
+@pytest.mark.parametrize("bad_name", [".", "..", "../evil", "/tmp/abs", "a/b", "a\\b", ""])
+def test_invalid_app_name_rejected_across_discovery_entrypoints(
+    tmp_path: Path, bad_name: str, monkeypatch: pytest.MonkeyPatch
+):
+    class Config(BaseModel):
+        host: str = "default"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="Invalid app_name"):
+        load(
+            Config,
+            app_name=bad_name,
+            formats=("toml",),
+            environment={"XDG_CONFIG_HOME": str(tmp_path)},
+        )
+
+    with pytest.raises(ValueError, match="Invalid app_name"):
+        config_edit_path(app_name=bad_name, formats=("toml",))
+
+
+@pytest.mark.parametrize("validate_default", [False, True])
+def test_load_and_init_handle_string_duration_defaults(tmp_path: Path, validate_default: bool):
+    from confdantic import init
+
+    class Sub(BaseModel):
+        model_config = ConfigDict(validate_default=validate_default)
+        timeout: Duration = "45s"  # type: ignore[assignment]
+
+    class Config(BaseModel):
+        model_config = ConfigDict(validate_default=validate_default)
+        timeout: Duration = "30s"  # type: ignore[assignment]
+        sub: Sub = Sub()
+        subs: list[Sub] = [Sub()]
+
+    loaded = load(Config, environment={})
+    assert loaded.timeout == timedelta(seconds=30)
+    assert loaded.sub.timeout == timedelta(seconds=45)
+    assert loaded.subs[0].timeout == timedelta(seconds=45)
+
+    target = tmp_path / "init.toml"
+    init(Config, target)
+    reloaded = load(Config, target, formats=("toml",), environment={})
+    assert reloaded.timeout == timedelta(seconds=30)
+    assert reloaded.sub.timeout == timedelta(seconds=45)
+    assert reloaded.subs[0].timeout == timedelta(seconds=45)
+
+
+def test_dataclass_load_and_init_handle_string_duration_defaults(tmp_path: Path):
+    from confdantic import init
+
+    @dataclass
+    class Sub:
+        timeout: Duration = "45s"  # type: ignore[assignment]
+
+    @dataclass
+    class Config:
+        timeout: Duration = "30s"  # type: ignore[assignment]
+        sub: Sub = field(default_factory=Sub)
+        subs: list[Sub] = field(default_factory=lambda: [Sub()])
+
+    loaded = load(Config, environment={})
+    assert loaded.timeout == timedelta(seconds=30)
+    assert loaded.sub.timeout == timedelta(seconds=45)
+    assert loaded.subs[0].timeout == timedelta(seconds=45)
+
+    target = tmp_path / "init_dc.toml"
+    init(Config, target)
+    reloaded = load(Config, target, formats=("toml",), environment={})
+    assert reloaded.timeout == timedelta(seconds=30)
+    assert reloaded.sub.timeout == timedelta(seconds=45)
+    assert reloaded.subs[0].timeout == timedelta(seconds=45)
+
+
+def test_quote_and_errors_escape_lone_surrogates():
+    class Config(BaseModel):
+        port: int = 1
+
+    with pytest.raises(InvalidEnvironmentValueError) as failure:
+        load(Config, env_prefix="APP", environment={"APP_PORT": "\udcff"})
+
+    text = str(failure.value)
+    assert "\\udcff" in text
+    assert text.encode("utf-8").decode("utf-8") == text

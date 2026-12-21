@@ -75,9 +75,22 @@ def to_jsonable_value(  # noqa: C901, PLR0911
 
 def serialize_value(value: ConfigValue, serialize_unsupported: bool) -> ConfigValue:
     if not serialize_unsupported:
-        return value
+        return _encode_supported(value)
 
     return to_jsonable_value(value, fallback=stringify_unsupported)
+
+
+def _encode_supported(value: Any) -> Any:  # noqa: ANN401
+    if isinstance(value, PurePath):
+        return value.as_posix()
+
+    if isinstance(value, Mapping):
+        return {key: _encode_supported(child) for key, child in value.items()}
+
+    if isinstance(value, (list, tuple)):
+        return [_encode_supported(child) for child in value]
+
+    return value
 
 
 def stringify_unsupported(value: ConfigValue) -> str:

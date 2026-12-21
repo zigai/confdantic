@@ -7,7 +7,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from confdantic.errors import InvalidKeyPathError, MalformedDocumentError, MultipleDocumentsError
-from confdantic.formats.base import RenderOptions, ValueLocation
+from confdantic.formats.base import MAX_DOCUMENT_DEPTH, RenderOptions, ValueLocation
 from confdantic.io import decode_utf8_sig
 from confdantic.plan import get_model_plan
 from confdantic.values import ConfigValue, serialize_value
@@ -77,11 +77,13 @@ class YAML:
             if not nodes or not isinstance(nodes[0], MappingNode):
                 raise MalformedDocumentError("YAML document root must be a mapping")
 
-            _check_nodes(nodes[0], set(), set())
+            _check_nodes(nodes[0])
             document = yaml.constructor.construct_document(nodes[0])
+            if not isinstance(document, Mapping):
+                raise MalformedDocumentError("YAML document root must be a mapping")
         except DuplicateKeyError:
             message = "Duplicate key in YAML document"
-        except (ruamel_yaml.YAMLError, TypeError, ValueError, IndexError):
+        except (ruamel_yaml.YAMLError, TypeError, ValueError, IndexError, RecursionError):
             message = "Invalid YAML document"
         else:
             return document
@@ -96,9 +98,13 @@ class YAML:
         options: RenderOptions,
     ) -> bytes:
         ruamel_yaml = _require_ruamel()
-        serialized = _quote_next_line(
-            serialize_value(dict(document), options.serialize_unsupported)
-        )
+        from ruamel.yaml.representer import RepresenterError
+
+        serialized = serialize_value(dict(document), options.serialize_unsupported)
+        if not options.serialize_unsupported:
+            _validate_yaml_value(serialized)
+
+        serialized = _quote_next_line(serialized)
         if options.comments:
             serialized = commented_value(serialized, plan)
 
@@ -106,7 +112,13 @@ class YAML:
         yaml.indent(mapping=2, sequence=4, offset=2)
         yaml.preserve_quotes = True
         stream = StringIO()
-        yaml.dump(serialized, stream)
+        try:
+            yaml.dump(serialized, stream)
+        except RepresenterError:
+            raise TypeError(
+                "Document contains a value that is not YAML serializable; "
+                "pass serialize_unsupported=True to save it as a string"
+            ) from None
 
         return stream.getvalue().encode("utf-8")
 
@@ -195,12 +207,17 @@ class YAML:
 
         ruamel_yaml = _require_ruamel()
         from ruamel.yaml.comments import CommentedMap
+        from ruamel.yaml.representer import RepresenterError
         from ruamel.yaml.util import load_yaml_guess_indent
 
         self.decode(data)
         yaml = ruamel_yaml.YAML()
         yaml.preserve_quotes = True
-        doc, indent, offset = load_yaml_guess_indent(decode_utf8_sig(data), yaml=yaml)
+        try:
+            doc, indent, offset = load_yaml_guess_indent(decode_utf8_sig(data), yaml=yaml)
+        except (ruamel_yaml.YAMLError, TypeError, ValueError, IndexError, RecursionError):
+            raise MalformedDocumentError("Invalid YAML document") from None
+
         if indent is not None:
             yaml.indent(mapping=indent, sequence=indent, offset=offset or 0)
 
@@ -215,9 +232,17 @@ class YAML:
 
             current = current[segment]
 
-        current[_quote_next_line(path[-1])] = _quote_next_line(value)
+        encoded_value = serialize_value(value, serialize_unsupported=False)
+        _validate_yaml_value(encoded_value)
+        current[_quote_next_line(path[-1])] = _quote_next_line(encoded_value)
         stream = StringIO()
-        yaml.dump(doc, stream)
+        try:
+            yaml.dump(doc, stream)
+        except RepresenterError:
+            raise TypeError(
+                "Document contains a value that is not YAML serializable; "
+                "pass serialize_unsupported=True to save it as a string"
+            ) from None
 
         return stream.getvalue().encode("utf-8")
 
@@ -239,29 +264,112 @@ def _quote_next_line(value: Any) -> Any:  # noqa: ANN401
     return value
 
 
-def _check_nodes(node: Any, active: set[int], visited: set[int]) -> None:  # noqa: ANN401
-    from ruamel.yaml.nodes import MappingNode, SequenceNode
+MAX_YAML_ALIAS_EXPANSION = 16_384
 
-    if id(node) in active:
-        raise MalformedDocumentError("Recursive YAML aliases are not supported")
 
-    if id(node) in visited:
-        return
+def _validate_yaml_value(value: Any) -> None:  # noqa: ANN401
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            for key, child in current.items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        "Configuration mapping keys must be strings; "
+                        "pass serialize_unsupported=True to save them as strings"
+                    )
 
-    active.add(id(node))
+                stack.append(child)
+        elif isinstance(current, (set, frozenset)):
+            raise TypeError(
+                f"Object of type {type(current).__name__} is not YAML serializable; "
+                "pass serialize_unsupported=True to save it as a string"
+            )
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
 
-    if isinstance(node, MappingNode):
+
+def _finalize_node(
+    node: Any,  # noqa: ANN401
+    visited: dict[int, tuple[int, int]],
+    mapping_node_cls: type[Any],
+    sequence_node_cls: type[Any],
+) -> None:
+    size = 1
+    height = 0
+    if isinstance(node, mapping_node_cls):
+        for key, value in node.value:
+            key_size, key_height = visited[id(key)]
+            val_size, val_height = visited[id(value)]
+            size += key_size + val_size
+            height = max(height, key_height + 1, val_height + 1)
+    elif isinstance(node, sequence_node_cls):
+        for value in node.value:
+            val_size, val_height = visited[id(value)]
+            size += val_size
+            height = max(height, val_height + 1)
+
+    visited[id(node)] = (size, height)
+
+
+def _push_node_children(
+    node: Any,  # noqa: ANN401
+    next_depth: int,
+    stack: list[tuple[Any, int, bool]],
+    mapping_node_cls: type[Any],
+    sequence_node_cls: type[Any],
+) -> None:
+    if isinstance(node, mapping_node_cls):
         for key, value in node.value:
             if key.tag not in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:merge"):
                 raise MalformedDocumentError("Configuration mapping keys must be strings")
 
-            _check_nodes(value, active, visited)
-    elif isinstance(node, SequenceNode):
-        for value in node.value:
-            _check_nodes(value, active, visited)
+            stack.append((key, next_depth, False))
+            stack.append((value, next_depth, False))
+    elif isinstance(node, sequence_node_cls):
+        stack.extend((value, next_depth, False) for value in node.value)
 
-    active.remove(id(node))
-    visited.add(id(node))
+
+def _check_nodes(root: Any) -> None:  # noqa: ANN401
+    from ruamel.yaml.nodes import MappingNode, SequenceNode
+
+    visited: dict[int, tuple[int, int]] = {}
+    active: set[int] = set()
+    extra_nodes = 0
+    stack: list[tuple[Any, int, bool]] = [(root, 0, False)]
+
+    while stack:
+        node, depth, leaving = stack.pop()
+        node_id = id(node)
+        if leaving:
+            active.remove(node_id)
+            _finalize_node(node, visited, MappingNode, SequenceNode)
+            continue
+
+        if depth > MAX_DOCUMENT_DEPTH:
+            raise MalformedDocumentError(
+                f"YAML document exceeds maximum nesting depth of {MAX_DOCUMENT_DEPTH}"
+            )
+
+        if node_id in active:
+            raise MalformedDocumentError("Recursive YAML aliases are not supported")
+
+        if node_id in visited:
+            sub_size, sub_height = visited[node_id]
+            if depth + sub_height > MAX_DOCUMENT_DEPTH:
+                raise MalformedDocumentError(
+                    f"YAML document exceeds maximum nesting depth of {MAX_DOCUMENT_DEPTH}"
+                )
+
+            extra_nodes += sub_size
+            if extra_nodes > MAX_YAML_ALIAS_EXPANSION:
+                raise MalformedDocumentError("YAML alias expansion exceeds maximum allowed size")
+
+            continue
+
+        active.add(node_id)
+        stack.append((node, depth, True))
+        _push_node_children(node, depth + 1, stack, MappingNode, SequenceNode)
 
 
 __all__ = ["YAML", "commented_value"]

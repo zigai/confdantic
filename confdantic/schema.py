@@ -210,9 +210,10 @@ def _type_schema(  # noqa: C901, PLR0911
     if is_union_origin(origin):
         return {"anyOf": [_type_schema(arg, defs, active) for arg in get_args(annotation)]}
 
-    if origin in SEQUENCE_ORIGINS:
+    container_origin = origin or annotation
+    if container_origin in SEQUENCE_ORIGINS:
         args = get_args(annotation)
-        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+        if container_origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
             return {
                 "type": "array",
                 "prefixItems": [_type_schema(arg, defs, active) for arg in args],
@@ -222,12 +223,12 @@ def _type_schema(  # noqa: C901, PLR0911
 
         item_schema = _type_schema(args[0], defs, active) if args else {}
         node: dict[str, Any] = {"type": "array", "items": item_schema}
-        if origin in (set, frozenset):
+        if container_origin in (set, frozenset):
             node["uniqueItems"] = True
 
         return node
 
-    if origin in MAPPING_ORIGINS:
+    if container_origin in MAPPING_ORIGINS:
         args = get_args(annotation)
         val_schema = _type_schema(args[1], defs, active) if len(args) == 2 else {}
         return {"type": "object", "additionalProperties": val_schema}

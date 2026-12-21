@@ -5,8 +5,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from confdantic.errors import MalformedDocumentError
-from confdantic.formats.base import RenderOptions, ValueLocation
+from confdantic.errors import MalformedDocumentError, escape_surrogates
+from confdantic.formats.base import RenderOptions, ValueLocation, check_nesting_depth
 from confdantic.formats.json_edit import edit_jsonc_bytes
 from confdantic.io import decode_utf8_sig
 from confdantic.values import ConfigValue, json_default, serialize_value
@@ -41,7 +41,11 @@ def json_location(decoded: Mapping[str, Any], path: Sequence[str]) -> ValueLocat
         else:
             return None
 
-    raw = current if isinstance(current, str) else json.dumps(current, ensure_ascii=False)
+    raw = (
+        escape_surrogates(current)
+        if isinstance(current, str)
+        else escape_surrogates(json.dumps(current, ensure_ascii=False))
+    )
 
     return ValueLocation(None, raw)
 
@@ -75,11 +79,13 @@ class JSON:
             )
         except MalformedDocumentError:
             raise
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
             pass
         else:
             if not isinstance(document, Mapping):
                 raise MalformedDocumentError("JSON document root must be a mapping")
+
+            check_nesting_depth(document, "JSON")
 
             return document
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import errno
 import os
-import tempfile
+import secrets
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -76,19 +76,23 @@ class ConfigFile:
 
             if self.path.exists():
                 mode = self.path.stat().st_mode & 0o777
-            elif mode is None:
-                mode = 0o644
 
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path: Path | None = None
             try:
-                with tempfile.NamedTemporaryFile(
-                    dir=self.path.parent, delete=False, prefix=".tmp_confdantic_"
-                ) as tmp:
-                    tmp_path = Path(tmp.name)
+                tmp_path, fd = _open_temp_file(self.path.parent, mode)
+                try:
+                    tmp_file = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+
+                with tmp_file as tmp:
                     tmp.write(data)
                     tmp.flush()
-                    tmp_path.chmod(mode)
+                    if mode is not None:
+                        tmp_path.chmod(mode)
+
                     os.fsync(tmp.fileno())
 
                 if overwrite:
@@ -109,6 +113,19 @@ class ConfigFile:
                 # After a replace the temporary name is gone; otherwise it is an orphan or a link.
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
+
+
+def _open_temp_file(directory: Path, mode: int | None) -> tuple[Path, int]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    create_mode = 0o666 if mode is None else 0o600
+    while True:
+        candidate = directory / f".tmp_confdantic_{secrets.token_hex(8)}"
+        try:
+            fd = os.open(candidate, flags, create_mode)
+        except FileExistsError:
+            continue
+
+        return candidate, fd
 
 
 def resolve_target(path: Path | str) -> Path:

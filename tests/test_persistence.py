@@ -616,3 +616,54 @@ def test_init_output_fits_the_schema_and_loads_strictly(tmp_path: Path, suffix: 
     )
     assert config.database == StarterDatabase()
     assert config.limits == {"x.y": 1}
+
+
+@pytest.mark.parametrize("ext", ["toml", "yaml", "json", "jsonc"])
+def test_path_fields_save_and_load_without_serialize_unsupported(tmp_path: Path, ext: str):
+    class PathConfig(BaseModel):
+        dest: Path = Path("some/where")
+        items: list[Path] = [Path("a/b"), Path("c/d")]
+
+    target = tmp_path / f"paths.{ext}"
+    save(PathConfig(), target)
+    assert load(PathConfig, target, formats=(ext,), environment={}) == PathConfig()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permission bits")
+def test_new_file_respects_umask_for_save_and_init(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def forbid_umask(_mask: int) -> int:
+        raise AssertionError("ConfigFile.write must not mutate process umask")
+
+    save_path = tmp_path / "save.toml"
+    init_path = tmp_path / "init.toml"
+    old_umask = os.umask(0o077)
+    try:
+        monkeypatch.setattr(os, "umask", forbid_umask)
+        save(Port(), save_path)
+        init(Port, init_path)
+    finally:
+        monkeypatch.undo()
+        os.umask(old_umask)
+
+    assert save_path.stat().st_mode & 0o777 == 0o600
+    assert init_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("suffix", [".toml", ".yaml", ".jsonc"])
+def test_control_characters_in_comments_do_not_break_reload(tmp_path: Path, suffix: str):
+    class ControlComment(BaseModel):
+        port: int = Field(
+            8080, description="one\x0btwo\x00three\x7ffour\x85five\u2028six\u2029seven"
+        )
+        mode: Literal["a\x0bb", "c\u2028d"] = Field("a\x0bb", description="mode")
+
+    target = tmp_path / f"ctrl{suffix}"
+    save(ControlComment(), target, comments=True)
+    loaded = load(ControlComment, target, formats=(suffix[1:],), environment={})
+    assert loaded == ControlComment()
+
+    init_target = tmp_path / f"init_ctrl{suffix}"
+    init(ControlComment, init_target, comments=True)
+    assert (
+        load(ControlComment, init_target, formats=(suffix[1:],), environment={}) == ControlComment()
+    )

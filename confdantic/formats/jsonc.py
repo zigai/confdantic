@@ -7,7 +7,12 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from confdantic.errors import MalformedDocumentError
-from confdantic.formats.base import CommentPosition, RenderOptions, ValueLocation
+from confdantic.formats.base import (
+    CommentPosition,
+    RenderOptions,
+    ValueLocation,
+    check_nesting_depth,
+)
 from confdantic.formats.json import json_location, reject_duplicate_keys, reject_nonfinite
 from confdantic.formats.json_edit import edit_jsonc_bytes
 from confdantic.io import decode_utf8_sig
@@ -161,11 +166,13 @@ class JSONC:
             )
         except MalformedDocumentError:
             raise
-        except (IndexError, json.JSONDecodeError, ValueError, TypeError):
+        except (IndexError, json.JSONDecodeError, ValueError, TypeError, RecursionError):
             pass
         else:
             if not isinstance(document, Mapping):
                 raise MalformedDocumentError("JSONC document root must be a mapping")
+
+            check_nesting_depth(document, "JSONC")
 
             return document
 

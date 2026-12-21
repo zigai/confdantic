@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Generic, TypeVar
 
-from confdantic.discovery import discover_system_file, discover_user_file
+from confdantic.discovery import discover_system_file, discover_user_file, validate_app_name
 from confdantic.env import bind_environment
 from confdantic.errors import (
     ConfigError,
@@ -28,7 +28,7 @@ from confdantic.io import read_bounded_bytes
 from confdantic.keypath import KeyPath, to_key_path
 from confdantic.merge import collect_origins, merge_overlay
 from confdantic.models.base import ModelValidationError
-from confdantic.plan import get_model_plan
+from confdantic.plan import ModelPlan, get_model_plan
 from confdantic.provenance import REDACTED, Metadata, Origin, SourceKind, UnknownKey
 
 M = TypeVar("M")
@@ -102,6 +102,7 @@ class Resolution(Generic[M]):
         origins = collect_origins(
             known, source, location, self.plan, locator=locator, decoded=document
         )
+        known, origins = _canonicalize_layer(known, origins, self.plan)
         merge_overlay(self.accumulated, known, self.origins, origins, self.plan)
 
     def apply_environment(self, prefix: str) -> None:
@@ -127,6 +128,7 @@ class Resolution(Generic[M]):
                 )
                 origins[key] = Origin(key, origin.source, path, origin.line, origin.raw_value)
 
+            overlay, origins = _canonicalize_layer(overlay, origins, self.plan)
             merge_overlay(self.accumulated, overlay, self.origins, origins, self.plan)
 
     def finish(self, *, strict: bool) -> tuple[M, Metadata]:
@@ -182,28 +184,13 @@ class Resolution(Generic[M]):
             if self.plan.target(key).forbidden:
                 raise entry.error()
 
-    def _known_only(self, mapping: Mapping[str, Any], prefix: KeyPath = ()) -> dict[str, Any]:
+    def _known_only(self, mapping: Mapping[str, Any]) -> dict[str, Any]:
         """Drop unknown keys, keeping the document's config-key spelling."""
-        result: dict[str, Any] = {}
-
-        for name, value in mapping.items():
-            key = (*prefix, name)
-            target = self.plan.target(key)
-            if not target.known:
-                continue
-
-            result[name] = self._known_value(value, key)
-
-        return result
-
-    def _known_value(self, value: Any, key: KeyPath) -> Any:  # noqa: ANN401
-        if isinstance(value, Mapping):
-            return self._known_only(value, key)
-
-        if isinstance(value, list):
-            return [self._known_value(item, (*key, str(index))) for index, item in enumerate(value)]
-
-        return value
+        return _transform_tree(
+            mapping,
+            keep=lambda key: self.plan.target(key).known,
+            key_name=lambda _src, _key, name: name,
+        )
 
     def _attribute(self, loc: tuple[int | str, ...], message: str, error_type: str) -> ConfigError:
         key = self.plan.key_for_loc(loc)
@@ -320,6 +307,134 @@ def _nearest_origin(key: KeyPath, origins: Mapping[KeyPath, Origin]) -> Origin |
     )
 
 
+def _has_secondary_aliases(model: type[Any]) -> bool:
+    seen: set[type[Any]] = set()
+    stack = [model]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+
+        seen.add(current)
+        plan = get_model_plan(current)
+        if plan.by_alias:
+            return True
+
+        for spec in plan.fields.values():
+            stack.extend(spec.nested_models)
+
+    return False
+
+
+def _canonicalize_key(key: KeyPath, plan: ModelPlan[Any]) -> KeyPath:
+    segments: list[str] = []
+    for index, segment in enumerate(key):
+        target = plan.target(key[: index + 1])
+        if target.spec is not None and target.depth == 0:
+            segments.append(target.spec.key)
+        else:
+            segments.append(segment)
+
+    return tuple(segments)
+
+
+def _transform_tree(
+    mapping: Mapping[str, Any],
+    *,
+    keep: Callable[[KeyPath], bool],
+    key_name: Callable[[Mapping[str, Any], KeyPath, str], str | None],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    stack: list[tuple[Mapping[str, Any] | list[Any], dict[str, Any] | list[Any], KeyPath]] = [
+        (mapping, result, ())
+    ]
+    while stack:
+        src, dst, prefix = stack.pop()
+        if isinstance(src, Mapping) and isinstance(dst, dict):
+            _transform_mapping(src, dst, prefix, stack, keep, key_name)
+        elif isinstance(src, list) and isinstance(dst, list):
+            _transform_list(src, dst, prefix, stack)
+
+    return result
+
+
+def _transform_mapping(
+    src: Mapping[str, Any],
+    dst: dict[str, Any],
+    prefix: KeyPath,
+    stack: list[tuple[Mapping[str, Any] | list[Any], dict[str, Any] | list[Any], KeyPath]],
+    keep: Callable[[KeyPath], bool],
+    key_name: Callable[[Mapping[str, Any], KeyPath, str], str | None],
+) -> None:
+    for name, value in src.items():
+        key = (*prefix, name)
+        if not keep(key):
+            continue
+
+        target_name = key_name(src, key, name)
+        if target_name is None:
+            continue
+
+        if isinstance(value, Mapping):
+            child_map: dict[str, Any] = {}
+            dst[target_name] = child_map
+            stack.append((value, child_map, key))
+        elif isinstance(value, list):
+            child_list: list[Any] = [None] * len(value)
+            dst[target_name] = child_list
+            stack.append((value, child_list, key))
+        else:
+            dst[target_name] = value
+
+
+def _transform_list(
+    src: list[Any],
+    dst: list[Any],
+    prefix: KeyPath,
+    stack: list[tuple[Mapping[str, Any] | list[Any], dict[str, Any] | list[Any], KeyPath]],
+) -> None:
+    for index, item in enumerate(src):
+        item_key = (*prefix, str(index))
+        if isinstance(item, Mapping):
+            child_map: dict[str, Any] = {}
+            dst[index] = child_map
+            stack.append((item, child_map, item_key))
+        elif isinstance(item, list):
+            child_list: list[Any] = [None] * len(item)
+            dst[index] = child_list
+            stack.append((item, child_list, item_key))
+        else:
+            dst[index] = item
+
+
+def _canonicalize_layer(
+    document: dict[str, Any],
+    origins: dict[KeyPath, Origin],
+    plan: ModelPlan[Any],
+) -> tuple[dict[str, Any], dict[KeyPath, Origin]]:
+    if not _has_secondary_aliases(plan.model):
+        return document, origins
+
+    def resolve_name(src: Mapping[str, Any], key: KeyPath, name: str) -> str | None:
+        target = plan.target(key)
+        canonical_name = target.spec.key if target.spec is not None and target.depth == 0 else name
+        if canonical_name != name and canonical_name in src:
+            return None
+
+        return canonical_name
+
+    canonical_doc = _transform_tree(document, keep=lambda _key: True, key_name=resolve_name)
+    canonical_origins: dict[KeyPath, Origin] = {}
+    for key, origin in origins.items():
+        canonical_key = _canonicalize_key(key, plan)
+        if canonical_key == key or canonical_key not in canonical_origins:
+            canonical_origins[canonical_key] = Origin(
+                canonical_key, origin.source, origin.path, origin.line, origin.raw_value
+            )
+
+    return canonical_doc, canonical_origins
+
+
 def load_with_metadata(
     model: type[M],
     path: str | Path | None = None,
@@ -347,10 +462,8 @@ def load_with_metadata(
     if max_file_size <= 0:
         raise ValueError("max_file_size must be positive")
 
-    if app_name is not None and (
-        not app_name or "/" in app_name or "\\" in app_name or ".." in app_name
-    ):
-        raise ValueError(f"Invalid app_name: {app_name!r}")
+    if app_name is not None:
+        validate_app_name(app_name)
 
     if defaults is not None and not isinstance(defaults, model):
         raise TypeError(f"defaults must be an instance of {model.__name__}")

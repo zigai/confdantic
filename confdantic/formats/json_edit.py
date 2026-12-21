@@ -7,6 +7,7 @@ from typing import Any
 from confdantic.errors import (
     InvalidKeyPathError,
     MalformedDocumentError,
+    escape_surrogates,
 )
 from confdantic.io import decode_utf8_sig
 
@@ -20,8 +21,9 @@ def edit_jsonc_bytes(data: bytes, path: Sequence[str], value: Any) -> bytes:  # 
 
     tokens = tokenize_jsonc(text)
     root_obj_idx = _find_root_object_token(tokens)
+    indent_unit = _detect_indent_unit(text)
 
-    new_text = _edit_object_at_path(text, tokens, root_obj_idx, list(path), value)
+    new_text = _edit_object_at_path(text, tokens, root_obj_idx, list(path), value, indent_unit)
 
     return new_text.encode("utf-8")
 
@@ -233,15 +235,20 @@ def _edit_object_at_path(
     obj_idx: int,
     segments: list[str],
     value: Any,  # noqa: ANN401
+    doc_indent_unit: str,
 ) -> str:
     members, closing_brace, has_trailing = _find_members(tokens, obj_idx)
+    base_indent, child_indent, indent_unit = _object_indentation(
+        text, tokens, obj_idx, members, closing_brace, doc_indent_unit
+    )
     seg = segments[0]
 
     if len(segments) == 1:
-        val_json = json.dumps(value, indent=2, allow_nan=False)
+        val_json = json.dumps(value, indent=indent_unit, allow_nan=False)
         if seg in members:
             _, _, v_start, v_end, _, _ = members[seg]
-            return text[:v_start] + val_json + text[v_end:]
+            indented_val = _indent_multiline_string(val_json, _line_indent(text, v_start))
+            return text[:v_start] + indented_val + text[v_end:]
 
         return _insert_member_into_object(
             text,
@@ -250,6 +257,8 @@ def _edit_object_at_path(
             seg,
             val_json,
             has_trailing,
+            base_indent,
+            child_indent,
         )
 
     if seg in members:
@@ -257,10 +266,10 @@ def _edit_object_at_path(
         if not val_is_obj:
             raise InvalidKeyPathError(f"Cannot traverse non-object at segment '{seg}' in key path")
 
-        return _edit_object_at_path(text, tokens, child_obj_idx, segments[1:], value)
+        return _edit_object_at_path(text, tokens, child_obj_idx, segments[1:], value, indent_unit)
 
     nested_dict = _build_nested_dict(segments[1:], value)
-    nested_json = json.dumps(nested_dict, indent=2, allow_nan=False)
+    nested_json = json.dumps(nested_dict, indent=indent_unit, allow_nan=False)
     return _insert_member_into_object(
         text,
         closing_brace,
@@ -268,7 +277,49 @@ def _edit_object_at_path(
         seg,
         nested_json,
         has_trailing,
+        base_indent,
+        child_indent,
     )
+
+
+def _line_indent(text: str, pos: int) -> str:
+    line_start = text.rfind("\n", 0, pos)
+    prefix = text[line_start + 1 : pos]
+    return prefix[: len(prefix) - len(prefix.lstrip(" \t"))]
+
+
+def _detect_indent_unit(text: str) -> str:
+    for line in text.split("\n"):
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith(("}", "]", "//", "/*", "*")):
+            continue
+
+        indent = line[: len(line) - len(stripped)]
+        if indent:
+            return indent
+
+    return "  "
+
+
+def _object_indentation(
+    text: str,
+    tokens: list[tuple[str, str, int, int]],
+    obj_idx: int,
+    members: Mapping[str, Any],
+    closing_brace_tok: tuple[str, str, int, int],
+    doc_indent_unit: str,
+) -> tuple[str, str, str]:
+    base_indent = _line_indent(text, closing_brace_tok[2])
+    obj_start = tokens[obj_idx][2]
+    for key_tok, *_ in members.values():
+        if "\n" in text[obj_start : key_tok[2]]:
+            child_indent = _line_indent(text, key_tok[2])
+            if len(child_indent) > len(base_indent) and child_indent.startswith(base_indent):
+                return base_indent, child_indent, child_indent[len(base_indent) :]
+
+            return base_indent, child_indent, doc_indent_unit
+
+    return base_indent, base_indent + doc_indent_unit, doc_indent_unit
 
 
 def _build_nested_dict(segments: list[str], leaf_val: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -291,15 +342,12 @@ def _insert_member_into_object(
     key: str,
     val_json: str,
     has_trailing_comma: bool,
+    base_indent: str,
+    child_indent: str,
 ) -> str:
     brace_start = closing_brace_tok[2]
-    line_start = text.rfind("\n", 0, brace_start)
-    line_prefix = text[line_start + 1 : brace_start]
-    base_indent = line_prefix[: len(line_prefix) - len(line_prefix.lstrip(" \t"))]
-    child_indent = base_indent + "  "
-
     indented_val = _indent_multiline_string(val_json, child_indent)
-    encoded_key = json.dumps(key, ensure_ascii=False)
+    encoded_key = escape_surrogates(json.dumps(key, ensure_ascii=False))
 
     if not members:
         insertion = f"\n{child_indent}{encoded_key}: {indented_val}\n{base_indent}"

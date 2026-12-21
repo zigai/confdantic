@@ -116,8 +116,8 @@ class DataclassAdapter:
                 description = None
 
             validation_alias = metadata.get("validation_alias")
-            if validation_alias is None:
-                validation_alias = metadata.get("alias")
+            raw_alias = metadata.get("alias")
+            alias = raw_alias if isinstance(raw_alias, str) else None
 
             has_default = (
                 dc_field.default is not dataclasses.MISSING
@@ -140,6 +140,7 @@ class DataclassAdapter:
                 default_factory=default_factory,
                 default_factory_takes_validated_data=False,
                 validation_alias=validation_alias,
+                alias=alias,
                 confdantic_meta=confdantic_meta,
                 constraints=constraints,
                 backend_field=dc_field,
@@ -185,7 +186,7 @@ class DataclassAdapter:
         kwargs: dict[str, Any] = {}
 
         if plan.extra == "forbid":
-            known_names = set(plan.by_key) | set(plan.fields)
+            known_names = set(plan.by_key) | set(plan.by_alias) | set(plan.fields)
             issues.extend(
                 ValidationIssue(
                     loc=(str(raw_key),),
@@ -197,17 +198,16 @@ class DataclassAdapter:
             )
 
         for name, spec in plan.fields.items():
-            if spec.key in document:
-                raw_value = document[spec.key]
-                kwargs[name] = _validate_value(
-                    spec.annotation,
-                    spec.constraints,
-                    raw_value,
-                    (spec.key,),
-                    issues,
-                )
-            elif name in document:
-                raw_value = document[name]
+            matched_key = next(
+                (
+                    candidate
+                    for candidate in (spec.key, *spec.aliases, name)
+                    if candidate in document
+                ),
+                None,
+            )
+            if matched_key is not None:
+                raw_value = document[matched_key]
                 kwargs[name] = _validate_value(
                     spec.annotation,
                     spec.constraints,
@@ -401,14 +401,15 @@ def _validate_value(  # noqa: C901, PLR0911
     if is_literal_origin(origin):
         return _validate_literal(annotation, value, loc, issues)
 
-    if origin in SEQUENCE_ORIGINS:
-        result = _validate_sequence(annotation, origin, value, loc, issues)
+    container_origin = origin or annotation
+    if container_origin in SEQUENCE_ORIGINS:
+        result = _validate_sequence(annotation, container_origin, value, loc, issues)
         if result is not None and constraints.has_any:
             _check_constraints(result, constraints, loc, issues)
 
         return result
 
-    if origin in MAPPING_ORIGINS:
+    if container_origin in MAPPING_ORIGINS:
         result = _validate_mapping(annotation, value, loc, issues)
         if result is not None and constraints.has_any:
             _check_constraints(result, constraints, loc, issues)
@@ -806,14 +807,15 @@ def _coerce_duration(
     loc: tuple[int | str, ...],
     issues: list[ValidationIssue],
 ) -> tuple[Any, bool]:
-    if isinstance(value, Duration):
-        return value, True
-
     if isinstance(value, timedelta):
-        return Duration.from_timedelta(value), True
+        return (value if isinstance(value, Duration) else Duration.from_timedelta(value)), True
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return Duration(seconds=value), True
+        try:
+            return Duration(seconds=value), True
+        except (OverflowError, ValueError) as exc:
+            issues.append(ValidationIssue(loc=loc, msg=str(exc), type="value_error"))
+            return value, False
 
     if isinstance(value, str):
         try:

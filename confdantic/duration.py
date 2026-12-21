@@ -22,6 +22,12 @@ UNIT_MICROSECONDS: dict[str, Decimal] = {
 }
 
 TERM_PATTERN = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s|m|h|d|w)")
+_MIN_TIMEDELTA_US = Decimal(timedelta.min.days) * Decimal(86_400_000_000)
+_MAX_TIMEDELTA_US = (
+    Decimal(timedelta.max.days) * Decimal(86_400_000_000)
+    + Decimal(timedelta.max.seconds) * Decimal(1_000_000)
+    + Decimal(timedelta.max.microseconds)
+)
 
 
 class Duration(timedelta):
@@ -97,12 +103,14 @@ def parse_duration(text: str) -> Duration:
 
     is_neg, s = _extract_sign(s)
     total_us = _parse_terms(s, text)
+    signed_us = -total_us if is_neg else total_us
+    if signed_us < _MIN_TIMEDELTA_US or signed_us > _MAX_TIMEDELTA_US:
+        raise ValueError(f"Duration out of range for timedelta: '{text}'")
 
-    int_us = int(total_us)
-    if is_neg:
-        int_us = -int_us
-
-    return Duration(microseconds=int_us)
+    try:
+        return Duration(microseconds=int(signed_us))
+    except OverflowError:
+        raise ValueError(f"Duration out of range for timedelta: '{text}'") from None
 
 
 def format_duration(td: timedelta) -> str:

@@ -5,10 +5,24 @@ from typing import Any, Literal
 from confdantic.annotations import literal_choices
 
 CommentFormat = Literal["json", "yaml", "toml"]
+_LINE_BREAKS = ("\r", "\n", "\x85", "\u2028", "\u2029")
 
 
 def sanitize_comment(comment: str) -> str:
-    return comment.replace("\n", " ").replace("\r", " ")
+    cleaned: list[str] = []
+    for char in comment:
+        if char in _LINE_BREAKS:
+            cleaned.append(" ")
+            continue
+
+        code = ord(char)
+        if (code < 0x20 and code != 0x09) or (0x7F <= code <= 0x9F) or (0xD800 <= code <= 0xDFFF):
+            cleaned.append(f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+            continue
+
+        cleaned.append(char)
+
+    return "".join(cleaned)
 
 
 def get_comment(
@@ -31,13 +45,13 @@ def get_comment(
 
     choices_comment = "choices: " + ", ".join(formatted_choices) if formatted_choices else None
     if not description:
-        return choices_comment
+        return sanitize_comment(choices_comment) if choices_comment else None
 
-    comment = sanitize_comment(description)
+    comment = description
     if choices_comment:
         comment += " | " + choices_comment
 
-    return comment
+    return sanitize_comment(comment)
 
 
 __all__ = ["CommentFormat", "get_comment", "sanitize_comment"]

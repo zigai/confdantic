@@ -98,6 +98,7 @@ class PydanticAdapter:
                     info.default_factory_takes_validated_data
                 ),
                 validation_alias=info.validation_alias,
+                alias=info.alias,
                 confdantic_meta=confdantic_meta,
                 constraints=_extract_pydantic_constraints(info),
                 backend_field=info,

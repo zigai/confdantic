@@ -56,21 +56,29 @@ def _read_from_stream(
     max_file_size: int,
 ) -> bytes:
     raw_stream = getattr(stream, "buffer", stream)
-    chunk = raw_stream.read(max_file_size + 1)
+    chunks: list[bytes] = []
+    total = 0
 
-    if isinstance(chunk, str):
-        data = chunk.encode("utf-8")
-    elif isinstance(chunk, (bytes, bytearray)):
-        data = bytes(chunk)
-    else:
-        raise TypeError("Configuration streams must return bytes or text")
+    while True:
+        chunk = raw_stream.read(max_file_size + 1 - total)
+        if isinstance(chunk, str):
+            part = chunk.encode("utf-8")
+        elif isinstance(chunk, (bytes, bytearray)):
+            part = bytes(chunk)
+        else:
+            raise TypeError("Configuration streams must return bytes or text")
 
-    if len(data) > max_file_size:
-        raise FileTooLargeError(
-            f"Stream content exceeds maximum permitted size of {max_file_size} bytes"
-        )
+        if not part:
+            break
 
-    return data
+        chunks.append(part)
+        total += len(part)
+        if total > max_file_size:
+            raise FileTooLargeError(
+                f"Stream content exceeds maximum permitted size of {max_file_size} bytes"
+            )
+
+    return b"".join(chunks)
 
 
 __all__ = [

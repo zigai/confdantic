@@ -701,3 +701,52 @@ def test_edit_rejects_a_format_that_cannot_be_edited(tmp_path: Path):
 
     with pytest.raises(UnsupportedFormatError), edit(target, EditConfig):
         pass
+
+
+def test_set_key_none_removes_toml_key(tmp_path: Path):
+    class Sub(BaseModel):
+        nick: str | None = None
+
+    class Config(BaseModel):
+        nick: str | None = None
+        name: str = "x"
+        sub: Sub = Sub()
+
+    path = tmp_path / "config.toml"
+    path.write_text('name = "x"\nnick = "bob"\n\n[sub]\nnick = "subbob"\n', encoding="utf-8")
+
+    set_key(path, "nick", None, model=Config)
+    set_key(path, "sub.nick", None, model=Config)
+    set_key(path, "missing.nick", None)
+
+    loaded = load(Config, path, formats=("toml",), environment={})
+    assert loaded.nick is None
+    assert loaded.sub.nick is None
+    assert "nick" not in path.read_text(encoding="utf-8")
+    assert "missing" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        b'{\n  "name": "x"\n}\n',
+        b'{\n    "name": "x"\n}\n',
+    ],
+    ids=["two-spaces", "four-spaces"],
+)
+@pytest.mark.parametrize("fmt", ["json", "jsonc"])
+def test_structured_json_edits_are_idempotent_and_keep_indentation(fmt: str, src: bytes):
+    once = set_bytes(fmt, src, "tags", ["a", "b"])
+    twice = set_bytes(fmt, once, "tags", ["a", "b"])
+    assert once == twice
+
+    nested_once = set_bytes(fmt, once, "nested", {"items": [1, 2]})
+    nested_twice = set_bytes(fmt, nested_once, "nested", {"items": [1, 2]})
+    assert nested_once == nested_twice
+
+    if b"    " in src:
+        assert b'\n    "tags": [\n        "a",\n        "b"\n    ]' in once
+        assert (
+            b'\n    "nested": {\n        "items": [\n            1,\n            2\n        ]\n    }'
+            in nested_once
+        )

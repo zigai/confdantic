@@ -1,5 +1,5 @@
-from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 import pytest
 import tomlkit
@@ -96,10 +96,10 @@ def test_save_toml_without_comments(tmp_path):
 
 def test_save_toml_with_arbitrary_type(tmp_path):
     class ArbitraryTomlModel(Confdantic):
-        base_path: Path
+        item_id: UUID
 
-    base_path = tmp_path / "config"
-    model = ArbitraryTomlModel(base_path=base_path)
+    item_id = UUID("12345678-1234-5678-1234-567812345678")
+    model = ArbitraryTomlModel(item_id=item_id)
     filepath = tmp_path / "arbitrary.toml"
 
     with pytest.raises(tomlkit.exceptions.ConvertError):
@@ -108,7 +108,27 @@ def test_save_toml_with_arbitrary_type(tmp_path):
     model.save(str(filepath), comments=False, serialize_unsupported=True)
     content = filepath.read_text()
     parsed = tomlkit.loads(content)
-    assert Path(parsed["base_path"]) == base_path
+    assert UUID(parsed["item_id"]) == item_id
+
+
+def test_save_toml_omits_none_in_sequences(tmp_path):
+    class ListNoneModel(Confdantic):
+        tags: list[str | None] = []
+        nested: list[list[int | None]] = []
+        pair: tuple[str | None, ...] = ()
+
+    model = ListNoneModel(
+        tags=["disk", None, "net"],
+        nested=[[1, None], [None, 2]],
+        pair=("a", None, "b"),
+    )
+    filepath = tmp_path / "list_none.toml"
+    model.save(str(filepath))
+
+    loaded = ListNoneModel.load(str(filepath))
+    assert loaded.tags == ["disk", "net"]
+    assert loaded.nested == [[1], [2]]
+    assert loaded.pair == ("a", "b")
 
 
 def test_save_toml_with_none_values(tmp_path):

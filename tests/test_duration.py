@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from confdantic import ConfigValidationError, InvalidEnvironmentValueError, load, set_key
 from confdantic.duration import Duration, format_duration, parse_duration
 
 
@@ -89,3 +91,25 @@ def test_duration_pydantic_field():
 
     with pytest.raises(ValidationError):
         ServiceConfig.model_validate({"timeout": "invalid_duration"})
+
+
+@pytest.mark.parametrize("text", ["1000000000d", "-1000000000d", "1000000000w"])
+def test_parse_duration_rejects_overflow_as_value_error(text: str, tmp_path):
+    class ServiceConfig(BaseModel):
+        timeout: Duration = Duration(seconds=1)
+
+    @dataclass
+    class DataclassServiceConfig:
+        timeout: Duration = field(default_factory=lambda: Duration(seconds=1))
+
+    with pytest.raises(ValueError, match="out of range"):
+        parse_duration(text)
+
+    for model_cls in (ServiceConfig, DataclassServiceConfig):
+        with pytest.raises(InvalidEnvironmentValueError, match="timeout"):
+            load(model_cls, env_prefix="APP", environment={"APP_TIMEOUT": text})
+
+        path = tmp_path / f"{model_cls.__name__}.toml"
+        path.write_text('timeout = "10s"\n', encoding="utf-8")
+        with pytest.raises(ConfigValidationError, match="timeout"):
+            set_key(path, "timeout", text, model=model_cls)

@@ -49,6 +49,7 @@ class RawFieldInfo:
     default_factory: Callable[[], Any] | None
     default_factory_takes_validated_data: bool
     validation_alias: Any
+    alias: str | None
     confdantic_meta: Mapping[str, Any]
     constraints: FieldConstraints
     backend_field: Any = field(default=None, repr=False, compare=False)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -235,3 +236,62 @@ def test_no_config_skips_all_files_and_keeps_env_and_contributions(tmp_path: Pat
     assert meta.where("host").source is SourceKind.ENV
     assert meta.where("port").source is SourceKind.FLAG
     assert meta.where("port").path == "--port"
+
+
+def test_yaml_nested_aliases_fail_fast():
+    lines = ["defs:", '  a0: &a0 ["x"]']
+    lines.extend(f"  a{level}: &a{level} [*a{level - 1}, *a{level - 1}]" for level in range(1, 18))
+    lines.append("x: [*a17, *a17]")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+    started = time.monotonic()
+    with pytest.raises(MalformedDocumentError, match="alias expansion"):
+        YAML().decode(payload)
+    assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.parametrize("depth", [300, 1500])
+@pytest.mark.parametrize("fmt", ["yaml", "toml", "toml_dotted", "json", "jsonc"])
+def test_deeply_nested_documents_raise_malformed_document_error(fmt: str, depth: int):
+    class Config(BaseModel):
+        a: object = None
+
+    if fmt == "yaml":
+        doc = "a: " + "[" * depth + "]" * depth + "\n"
+        fmt_name = "yaml"
+    elif fmt == "toml":
+        doc = "a = " + "[" * depth + "]" * depth + "\n"
+        fmt_name = "toml"
+    elif fmt == "toml_dotted":
+        doc = ".".join(["a"] * depth) + " = 1\n"
+        fmt_name = "toml"
+    else:
+        doc = '{"a":' + "[" * depth + "]" * depth + "}"
+        fmt_name = fmt
+
+    with pytest.raises(MalformedDocumentError):
+        load(Config, "-", formats=(fmt_name,), stdin=io.BytesIO(doc.encode()), environment={})
+
+
+def test_read_bounded_bytes_reads_short_read_streams_to_eof():
+    class Trickle(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._data = io.BytesIO(data)
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, n: int = -1) -> bytes:
+            return self._data.read(3 if n < 0 else min(n, 3))
+
+    payload = b'host = "example-host"\n'
+    assert read_bounded_bytes(Trickle(payload), max_file_size=len(payload)) == payload
+
+    with pytest.raises(FileTooLargeError):
+        read_bounded_bytes(Trickle(payload), max_file_size=len(payload) - 1)
+
+    class Config(BaseModel):
+        host: str = ""
+
+    loaded = load(Config, "-", formats=("toml",), stdin=Trickle(payload), environment={})
+    assert loaded.host == "example-host"

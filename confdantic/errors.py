@@ -63,7 +63,7 @@ class ConfigError(ConfdanticError):
 
             text += f"\n  --> set by {self.origin.describe()}"
 
-        return text
+        return escape_surrogates(text)
 
 
 class ConfigValidationError(ConfigError):
@@ -100,7 +100,7 @@ class UnknownKeyError(ConfigError):
         if self.origin is not None:
             text += f"\n  --> set by {self.origin.describe()}"
 
-        return text
+        return escape_surrogates(text)
 
 
 class InvalidEnvironmentValueError(ConfigError):
@@ -126,9 +126,17 @@ def format_key(key: KeyPath) -> str:
     return ".".join(segment.replace("\\", "\\\\").replace(".", "\\.") for segment in key)
 
 
+def escape_surrogates(text: str) -> str:
+    """Replace lone UTF-16 surrogates with Unicode escapes so text is UTF-8 encodable."""
+    if all(not (0xD800 <= ord(ch) <= 0xDFFF) for ch in text):
+        return text
+
+    return "".join(f"\\u{ord(ch):04x}" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
 def quote(text: str) -> str:
     """Quote text for diagnostics, escaping quotes, backslashes, and control characters."""
-    return json.dumps(text, ensure_ascii=False)
+    return escape_surrogates(json.dumps(text, ensure_ascii=False))
 
 
 __all__ = [
@@ -143,6 +151,7 @@ __all__ = [
     "NoFormatsError",
     "UnknownKeyError",
     "UnsupportedFormatError",
+    "escape_surrogates",
     "format_key",
     "quote",
     "unknown_key_message",

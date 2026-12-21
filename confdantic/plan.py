@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
@@ -22,7 +23,13 @@ from confdantic.comments import CommentFormat, get_comment
 from confdantic.duration import Duration, format_duration, format_iso8601_duration
 from confdantic.errors import ConfdanticError, format_key
 from confdantic.keypath import KeyPath
-from confdantic.models.base import FieldConstraints, ModelAdapter, RawFieldInfo, ValueValidator
+from confdantic.models.base import (
+    FieldConstraints,
+    ModelAdapter,
+    ModelValidationError,
+    RawFieldInfo,
+    ValueValidator,
+)
 from confdantic.models.dispatch import adapter_for_type, is_model_instance, is_model_type
 
 ALLOWED_METADATA_KEYS = frozenset({"key", "env", "secret", "cli"})
@@ -46,6 +53,7 @@ class FieldSpec:
     description: str | None
     constraints: FieldConstraints
     raw_field: RawFieldInfo
+    aliases: tuple[str, ...] = ()
 
     def get_comment(self, fmt: CommentFormat, add_choices: bool = True) -> str | None:
         return get_comment(self.raw_field, fmt=fmt, add_choices=add_choices)
@@ -74,6 +82,11 @@ class ModelPlan(Generic[M]):
     extra_type: Any
     """The value type of keys an `extra="allow"` model does not declare."""
     adapter: ModelAdapter
+    by_alias: dict[str, FieldSpec]
+
+    def field_for_key(self, key: str) -> FieldSpec | None:
+        """Return the field declared for a config key or any secondary validation alias."""
+        return self.by_key.get(key) or self.by_alias.get(key)
 
     def target(self, key: KeyPath) -> KeyTarget:
         if not key:
@@ -92,28 +105,29 @@ class ModelPlan(Generic[M]):
         return self.target(key).secret
 
     def contains_secret(self, value: object, key: KeyPath = ()) -> bool:
-        if key and self.is_secret_path(key):
-            return True
+        stack: list[tuple[ModelPlan[Any], Any, KeyPath]] = [(self, value, key)]
+        while stack:
+            plan, current, current_key = stack.pop()
+            if (current_key and plan.is_secret_path(current_key)) or is_secret_type(type(current)):
+                return True
 
-        if is_secret_type(type(value)):
-            return True
+            if is_model_instance(current):
+                inner_plan = get_model_plan(type(current))
+                if any(spec.is_secret for spec in inner_plan.fields.values()):
+                    return True
 
-        if is_model_instance(value):
-            plan = get_model_plan(type(value))
-            return any(
-                spec.is_secret or plan.contains_secret(getattr(value, spec.name), (spec.key,))
-                for spec in plan.fields.values()
-            )
-
-        if isinstance(value, Mapping):
-            return any(
-                self.contains_secret(child, (*key, str(name))) for name, child in value.items()
-            )
-
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return any(
-                self.contains_secret(child, (*key, str(index))) for index, child in enumerate(value)
-            )
+                stack.extend(
+                    (inner_plan, getattr(current, spec.name), (spec.key,))
+                    for spec in inner_plan.fields.values()
+                )
+            elif isinstance(current, Mapping):
+                stack.extend(
+                    (plan, child, (*current_key, str(name))) for name, child in current.items()
+                )
+            elif isinstance(current, (list, tuple, set, frozenset)):
+                stack.extend(
+                    (plan, child, (*current_key, str(index))) for index, child in enumerate(current)
+                )
 
         return False
 
@@ -233,14 +247,130 @@ def _plan_defaults(plan: ModelPlan[Any], active: frozenset[type[Any]]) -> dict[s
             continue
 
         validated[spec.name] = value
-        dumped = (
-            value
-            if spec.annotation is Any or spec.entry_type is Any
-            else spec.adapter.dump_python(value, mode="python", by_alias=False, warnings=False)
-        )
-        document[spec.key] = _document_value(spec.annotation, dumped, value)
+        if spec.annotation is Any or spec.entry_type is Any:
+            document[spec.key] = _document_value(spec.annotation, value, value)
+            continue
+
+        if is_model_instance(value):
+            document[spec.key] = _model_default_document(value, active)
+            continue
+
+        if _contains_model_instance(value):
+            document[spec.key] = _container_default_document(
+                spec.annotation, value, active, plan.adapter
+            )
+            continue
+
+        try:
+            coerced = spec.adapter.validate_python(value, by_alias=True, by_name=True)
+        except ModelValidationError:
+            document[spec.key] = _document_value(spec.annotation, value, value)
+            continue
+
+        validated[spec.name] = coerced
+        dumped = spec.adapter.dump_python(coerced, mode="python", by_alias=False, warnings=False)
+        document[spec.key] = _document_value(spec.annotation, dumped, coerced)
 
     return document
+
+
+def _contains_model_instance(value: object) -> bool:
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if is_model_instance(current):
+            return True
+
+        if isinstance(current, Mapping):
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+
+    return False
+
+
+def _model_default_document(instance: Any, active: frozenset[type[Any]]) -> dict[str, Any]:  # noqa: ANN401
+    plan = get_model_plan(type(instance))
+    if plan.model in active:
+        return {}
+
+    active |= {plan.model}
+    document: dict[str, Any] = {}
+    for spec in plan.fields.values():
+        value = getattr(instance, spec.name)
+        document[spec.key] = _default_entry_value(
+            spec.annotation, value, spec.adapter, plan.adapter, active
+        )
+
+    model_extra = getattr(instance, "model_extra", None)
+    if isinstance(model_extra, Mapping):
+        for name, extra_val in model_extra.items():
+            document[name] = _default_entry_value(
+                plan.extra_type, extra_val, None, plan.adapter, active
+            )
+
+    return document
+
+
+def _container_default_document(
+    annotation: object,
+    value: object,
+    active: frozenset[type[Any]],
+    model_adapter: ModelAdapter,
+) -> object:
+    inner = unwrap_optional(annotation)
+    origin = get_origin(inner) or inner
+    if isinstance(value, Mapping):
+        item_ann = entry_type(inner) if origin in MAPPING_ORIGINS else Any
+        return {
+            key: _default_entry_value(item_ann, item, None, model_adapter, active)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [
+            _default_entry_value(
+                _sequence_type(inner, index) if origin in SEQUENCE_ORIGINS else Any,
+                item,
+                None,
+                model_adapter,
+                active,
+            )
+            for index, item in enumerate(value)
+        ]
+
+    return value
+
+
+def _default_entry_value(
+    annotation: object,
+    value: object,
+    validator: ValueValidator | None,
+    model_adapter: ModelAdapter,
+    active: frozenset[type[Any]],
+) -> object:
+    if is_model_instance(value):
+        return _model_default_document(value, active)
+
+    if _contains_model_instance(value):
+        return _container_default_document(annotation, value, active, model_adapter)
+
+    if annotation is Any or entry_type(annotation) is Any:
+        return _document_value(annotation, value, value)
+
+    resolved_validator = validator or (
+        model_adapter.type_validator(annotation) if annotation is not None else None
+    )
+    if resolved_validator is None:
+        return _document_value(annotation, value, value)
+
+    try:
+        coerced = resolved_validator.validate_python(value, by_alias=True, by_name=True)
+    except ModelValidationError:
+        return _document_value(annotation, value, value)
+
+    dumped = resolved_validator.dump_python(coerced, mode="python", by_alias=False, warnings=False)
+    return _document_value(annotation, dumped, coerced)
 
 
 def _key_target(
@@ -250,62 +380,67 @@ def _key_target(
     depth: int,
     secret: bool,
 ) -> KeyTarget:
-    if not segments:
-        return KeyTarget(known=True, spec=spec, depth=depth, secret=secret, annotation=annotation)
+    while segments:
+        inner = unwrap_optional(annotation)
+        origin = get_origin(inner) or inner
+        if is_union_origin(origin):
+            targets = [_key_target(arg, segments, spec, depth, secret) for arg in get_args(inner)]
+            known = next((target for target in targets if target.known), None)
+            return KeyTarget(
+                known=known is not None,
+                spec=known.spec if known else spec,
+                depth=known.depth if known else depth,
+                secret=any(target.secret for target in targets),
+                forbidden=any(target.forbidden for target in targets),
+                annotation=known.annotation if known else None,
+            )
 
-    inner = unwrap_optional(annotation)
-    origin = get_origin(inner)
-    if is_union_origin(origin):
-        targets = [_key_target(arg, segments, spec, depth, secret) for arg in get_args(inner)]
-        known = next((target for target in targets if target.known), None)
-        return KeyTarget(
-            known=known is not None,
-            spec=known.spec if known else spec,
-            depth=known.depth if known else depth,
-            secret=any(target.secret for target in targets),
-            forbidden=any(target.forbidden for target in targets),
-            annotation=known.annotation if known else None,
-        )
+        if inner is Any:
+            return KeyTarget(
+                known=True,
+                spec=spec,
+                depth=depth + len(segments),
+                secret=secret,
+                annotation=Any,
+            )
 
-    if inner is Any:
-        return KeyTarget(
-            known=True, spec=spec, depth=depth + len(segments), secret=secret, annotation=Any
-        )
+        if is_model_type(inner):
+            plan = get_model_plan(inner)
+            field = plan.field_for_key(segments[0])
+            if field is None and plan.extra == "allow":
+                annotation = plan.extra_type
+                segments = segments[1:]
+                spec = None
+                depth = 0
+                continue
 
-    if is_model_type(inner):
-        return _model_key_target(get_model_plan(inner), segments, secret)
+            if field is None:
+                return KeyTarget(known=False, secret=secret, forbidden=plan.extra == "forbid")
 
-    return _container_key_target(inner, segments, spec, depth, secret)
+            annotation = field.annotation
+            segments = segments[1:]
+            spec = field
+            depth = 0
+            secret = secret or field.is_secret
+            continue
 
+        if origin in MAPPING_ORIGINS:
+            annotation = entry_type(inner) or Any
+            segments = segments[1:]
+            depth += 1
+            continue
 
-def _model_key_target(plan: ModelPlan[Any], segments: KeyPath, secret: bool) -> KeyTarget:
-    field = plan.by_key.get(segments[0])
-    if field is None and plan.extra == "allow":
-        return _key_target(plan.extra_type, segments[1:], None, 0, secret)
+        if origin in SEQUENCE_ORIGINS and segments[0].isdigit():
+            item = _sequence_type(inner, int(segments[0]))
+            if item is not None:
+                annotation = item
+                segments = segments[1:]
+                depth += 1
+                continue
 
-    if field is None:
-        return KeyTarget(known=False, secret=secret, forbidden=plan.extra == "forbid")
+        return KeyTarget(known=False, spec=spec, depth=depth, secret=secret)
 
-    return _key_target(field.annotation, segments[1:], field, 0, secret or field.is_secret)
-
-
-def _container_key_target(
-    annotation: object,
-    segments: KeyPath,
-    spec: FieldSpec | None,
-    depth: int,
-    secret: bool,
-) -> KeyTarget:
-    origin = get_origin(annotation)
-    if origin in MAPPING_ORIGINS:
-        return _key_target(entry_type(annotation) or Any, segments[1:], spec, depth + 1, secret)
-
-    if origin in SEQUENCE_ORIGINS and segments[0].isdigit():
-        item = _sequence_type(annotation, int(segments[0]))
-        if item is not None:
-            return _key_target(item, segments[1:], spec, depth + 1, secret)
-
-    return KeyTarget(known=False, spec=spec, depth=depth, secret=secret)
+    return KeyTarget(known=True, spec=spec, depth=depth, secret=secret, annotation=annotation)
 
 
 def _sequence_type(annotation: object, index: int) -> object:
@@ -321,7 +456,7 @@ def _sequence_type(annotation: object, index: int) -> object:
 
 def _unknown_keys(annotation: object, value: object, prefix: KeyPath) -> list[KeyPath]:
     inner = unwrap_optional(annotation)
-    origin = get_origin(inner)
+    origin = get_origin(inner) or inner
     if is_union_origin(origin):
         variants = [set(_unknown_keys(arg, value, prefix)) for arg in get_args(inner)]
         return sorted(set.intersection(*variants))
@@ -354,7 +489,7 @@ def _unknown_model_keys(
     unknown: list[KeyPath] = []
     for name, value in document.items():
         path = (*prefix, name)
-        if spec := plan.by_key.get(name):
+        if spec := plan.field_for_key(name):
             unknown.extend(_unknown_keys(spec.annotation, value, path))
         elif plan.extra != "allow":
             unknown.append(path)
@@ -388,7 +523,7 @@ def _document_value(annotation: object, value: object, original: object) -> obje
 
 
 def _container_document_value(annotation: object, value: object, original: object) -> object:
-    origin = get_origin(annotation)
+    origin = get_origin(annotation) or annotation
     if origin in MAPPING_ORIGINS and isinstance(value, Mapping):
         return {
             key: _document_value(
@@ -424,7 +559,8 @@ def _union_document_value(
         return _union_document([get_model_plan(model) for model in models], value)
 
     for annotation in annotations:
-        origin = get_origin(unwrap_optional(annotation))
+        inner = unwrap_optional(annotation)
+        origin = get_origin(inner) or inner
         if (origin in MAPPING_ORIGINS and isinstance(value, Mapping)) or (
             origin in SEQUENCE_ORIGINS and isinstance(value, (list, tuple))
         ):
@@ -445,9 +581,9 @@ def _location_key(annotation: object, loc: tuple[int | str, ...], prefix: KeyPat
     if is_model_type(inner):
         plan = get_model_plan(inner)
         if plan.adapter.loc_by_alias(inner):
-            field = plan.by_key.get(str(loc[0])) or plan.fields.get(str(loc[0]))
+            field = plan.field_for_key(str(loc[0])) or plan.fields.get(str(loc[0]))
         else:
-            field = plan.fields.get(str(loc[0])) or plan.by_key.get(str(loc[0]))
+            field = plan.fields.get(str(loc[0])) or plan.field_for_key(str(loc[0]))
 
         if field is not None:
             path = (*prefix, field.key)
@@ -485,7 +621,7 @@ def _container_location_key(
 ) -> KeyPath:
     segment, *rest = loc
     path = (*prefix, str(segment))
-    origin = get_origin(annotation)
+    origin = get_origin(annotation) or annotation
     if origin in MAPPING_ORIGINS:
         return _location_key(entry_type(annotation), tuple(rest), path)
 
@@ -578,15 +714,29 @@ def compile_model_plan(
     resolved_adapter = adapter or adapter_for_type(model_cls)
     fields: dict[str, FieldSpec] = {}
     by_key: dict[str, FieldSpec] = {}
+    by_alias: dict[str, FieldSpec] = {}
     for name, info in resolved_adapter.raw_fields(model_cls).items():
         spec = compile_field_spec(name, info, model_cls, resolved_adapter)
         if not spec.key or "." in spec.key:
             raise ConfdanticError(f"Invalid config key '{spec.key}' for field '{name}'")
 
-        if spec.key in by_key:
+        if spec.key in by_key or spec.key in by_alias:
+            existing = by_key.get(spec.key) or by_alias[spec.key]
             raise ConfdanticError(
-                f"Fields '{by_key[spec.key].name}' and '{name}' share config key '{spec.key}'"
+                f"Fields '{existing.name}' and '{name}' share config key '{spec.key}'"
             )
+
+        for alias in spec.aliases:
+            if not alias or "." in alias:
+                raise ConfdanticError(f"Invalid config key '{alias}' for field '{name}'")
+
+            if alias in by_key or alias in by_alias:
+                existing = by_key.get(alias) or by_alias[alias]
+                raise ConfdanticError(
+                    f"Fields '{existing.name}' and '{name}' share config key '{alias}'"
+                )
+
+            by_alias[alias] = spec
 
         fields[name] = spec
         by_key[spec.key] = spec
@@ -600,6 +750,7 @@ def compile_model_plan(
         extra=extra,
         extra_type=extra_type,
         adapter=resolved_adapter,
+        by_alias=by_alias,
     )
 
 
@@ -621,6 +772,8 @@ def compile_field_spec(
     if key is not None and raw_field.validation_alias != key:
         raise ConfdanticError(f"Field '{name}' configuration key must match its validation alias")
 
+    resolved_key, aliases = _resolve_config_keys(name, key, raw_field)
+
     env = meta.get("env")
     if env is not None and env is not False and not (isinstance(env, str) and env):
         raise ConfdanticError(f"Field '{name}' env must be a variable name or False")
@@ -635,7 +788,7 @@ def compile_field_spec(
 
     return FieldSpec(
         name=name,
-        key=key if key is not None else name,
+        key=resolved_key,
         env=env or None,
         env_disabled=env is False,
         is_secret=is_secret,
@@ -649,7 +802,31 @@ def compile_field_spec(
         description=raw_field.description,
         constraints=raw_field.constraints,
         raw_field=raw_field,
+        aliases=aliases,
     )
+
+
+def _resolve_config_keys(
+    name: str, key: str | None, raw_field: RawFieldInfo
+) -> tuple[str, tuple[str, ...]]:
+    if key is not None:
+        return key, ()
+
+    validation_alias = raw_field.validation_alias
+    if isinstance(validation_alias, str):
+        return validation_alias, ()
+
+    pydantic = sys.modules.get("pydantic")
+    alias_choices_cls = getattr(pydantic, "AliasChoices", None) if pydantic is not None else None
+    if isinstance(alias_choices_cls, type) and isinstance(validation_alias, alias_choices_cls):
+        choices = tuple(choice for choice in validation_alias.choices if isinstance(choice, str))
+        if choices:
+            return choices[0], choices[1:]
+
+    if isinstance(raw_field.alias, str):
+        return raw_field.alias, ()
+
+    return name, ()
 
 
 __all__ = [

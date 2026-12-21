@@ -6,7 +6,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from confdantic.errors import InvalidKeyPathError, MalformedDocumentError
-from confdantic.formats.base import RenderOptions, ValueLocation
+from confdantic.formats.base import RenderOptions, ValueLocation, check_nesting_depth
 from confdantic.io import decode_utf8_sig
 from confdantic.plan import get_model_plan
 from confdantic.values import ConfigValue, serialize_value
@@ -81,9 +81,10 @@ class TOML:
     def decode(self, data: bytes) -> Mapping[str, Any]:
         try:
             doc = tomllib.loads(decode_utf8_sig(data))
-        except (tomllib.TOMLDecodeError, TypeError, ValueError):
+        except (tomllib.TOMLDecodeError, TypeError, ValueError, RecursionError):
             pass
         else:
+            check_nesting_depth(doc, "TOML")
             return doc
 
         raise MalformedDocumentError("Invalid TOML document")
@@ -134,9 +135,13 @@ class TOML:
         tomlkit = _require_tomlkit()
         try:
             doc = tomlkit.loads(decode_utf8_sig(data))
-        except (tomlkit.exceptions.TOMLKitError, TypeError, ValueError, IndexError):
+        except (tomlkit.exceptions.TOMLKitError, TypeError, ValueError, IndexError, RecursionError):
             pass
         else:
+            check_nesting_depth(doc, "TOML")
+            if value is None:
+                return _delete_toml_key(doc, path, data, tomlkit)
+
             current: Any = doc
             for segment in path[:-1]:
                 if segment not in current:
@@ -148,11 +153,35 @@ class TOML:
 
                 current = current[segment]
 
-            current[path[-1]] = value
+            current[path[-1]] = _without_none(serialize_value(value, serialize_unsupported=False))
 
             return tomlkit.dumps(doc).encode("utf-8")
 
         raise MalformedDocumentError("Invalid TOML document")
+
+
+def _delete_toml_key(
+    doc: Any,  # noqa: ANN401
+    path: Sequence[str],
+    original: bytes,
+    tomlkit: ModuleType,
+) -> bytes:
+    current: Any = doc
+    for segment in path[:-1]:
+        if segment not in current:
+            return original
+
+        if not isinstance(current[segment], Mapping):
+            raise InvalidKeyPathError(
+                f"Cannot traverse non-object at segment '{segment}' in key path"
+            )
+
+        current = current[segment]
+
+    if path[-1] in current:
+        del current[path[-1]]
+
+    return tomlkit.dumps(doc).encode("utf-8")
 
 
 def _without_none(value: Any) -> Any:  # noqa: ANN401
@@ -160,8 +189,8 @@ def _without_none(value: Any) -> Any:  # noqa: ANN401
     if isinstance(value, dict):
         return {key: _without_none(child) for key, child in value.items() if child is not None}
 
-    if isinstance(value, list):
-        return [_without_none(child) for child in value]
+    if isinstance(value, (list, tuple)):
+        return [_without_none(child) for child in value if child is not None]
 
     return value
 
